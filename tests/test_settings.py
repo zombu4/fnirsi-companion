@@ -140,6 +140,88 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(settings.event_log_path(), os.path.join('/x/FNIRSI Companion', 'events.log'))
 
 
+class DataFoldersTest(unittest.TestCase):
+    """core.datafolders on a temporary home: paths.home, cache_dir and documents_dir point into it, so nothing
+    outside the test's folder can be touched."""
+
+    def setUp(self):
+        from fnirsi_companion.core import datafolders
+        self.df = datafolders
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        h = self.tmp.name
+        self.docs = os.path.join(h, 'Documents', paths.APP_NAME)
+        self.cache = os.path.join(h, 'cache', paths.APP_NAME)
+        self.cfg = os.path.join(h, 'config', paths.APP_NAME)
+        for target, value in (('home', lambda: h), ('cache_dir', lambda: self.cache),
+                              ('documents_dir', lambda: self.docs)):
+            p = mock.patch.object(paths, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.s = settings.Settings(os.path.join(self.cfg, 'settings.json'))
+        self.custom_rec = os.path.join(h, 'my-recordings')
+        self.s.set('recordings_folder', self.custom_rec)
+
+    def touch(self, *parts):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('x')
+        return path
+
+    def test_entry_rules_follow_the_uninstaller(self):
+        own = self.df.is_own_entry
+        self.assertTrue(own('backups', 'LC1020E-0123456789ABCDEF01234567', True))
+        self.assertTrue(own('backups', '2C53T-0A', True))
+        self.assertFalse(own('backups', 'LC1020E-0123abcd', True))         # lower-case is not a UID of the program
+        self.assertFalse(own('backups', 'LC1020E-', True))
+        self.assertFalse(own('backups', 'LC1020E-0A', False))              # a file of that name is not its folder
+        self.assertTrue(own('calibrations', 'LC1020E-0A', True))
+        self.assertFalse(own('calibrations', '2C53T-0A', True))
+        for name in ('LC1020E_2026-12-05_10-00-00.csv', '2C53T_x.csv', 'FNIRSI_x.csv', 'FNIRSI-trend_x.csv'):
+            self.assertTrue(own('recordings', name, False), name)
+        self.assertFalse(own('recordings', 'notes.csv', False))
+        self.assertFalse(own('recordings', 'LC1020E_x.txt', False))
+        for name in ('dmmcheck-123.json', 'own-a.json', 'none-b.json'):
+            self.assertTrue(own('references', name, False), name)
+        self.assertFalse(own('references', 'other.json', False))
+        self.assertFalse(own('references', 'own-a.json', True))
+
+    def test_folders_of_both_questions(self):
+        self.assertEqual(self.df.own_folders(self.s), [self.cfg, self.cache])
+        pairs = self.df.user_folders(self.s)
+        self.assertIn(('recordings', self.custom_rec), pairs)
+        self.assertIn(('recordings', os.path.join(self.docs, 'Recordings')), pairs)
+        for kind, sub in (('backups', 'Backups'), ('calibrations', 'Calibrations'), ('references', 'References')):
+            self.assertIn((kind, os.path.join(self.docs, sub)), pairs)
+        self.assertEqual(len(pairs), len(set(pairs)))
+        other = settings.Settings(os.path.join(self.tmp.name, 'cfg', 'settings.json'))
+        self.assertEqual(self.df.own_folders(other), [self.cache])          # a folder not named APP_NAME is not its own
+
+    def test_remove_own_and_clean_user(self):
+        self.touch(self.cache, 'release.bin')
+        self.assertEqual(self.df.remove_own([self.cfg, self.cache]), [])
+        self.assertFalse(os.path.exists(self.cfg) or os.path.exists(self.cache))
+        b = os.path.join(self.docs, 'Backups')
+        self.touch(b, 'LC1020E-0A', 'settings.bin')
+        keep_b = self.touch(b, 'mine', 'x.txt')
+        self.touch(self.custom_rec, 'LC1020E_1.csv')
+        self.touch(self.custom_rec, 'FNIRSI-trend_1.csv')
+        keep_r = self.touch(self.custom_rec, 'notes.csv')
+        c = os.path.join(self.docs, 'Calibrations')
+        self.touch(c, 'LC1020E-0A', '20261205-084509', 'session.json')
+        r = os.path.join(self.docs, 'References')
+        self.touch(r, 'dmmcheck-1.json')
+        failed, stayed = self.df.clean_user(self.df.user_folders(self.s), self.docs)
+        self.assertEqual(failed, [])
+        self.assertEqual(sorted(stayed), sorted([b, self.custom_rec]))
+        self.assertTrue(os.path.isfile(keep_b) and os.path.isfile(keep_r))
+        self.assertFalse(os.path.exists(os.path.join(b, 'LC1020E-0A')))
+        self.assertEqual(os.listdir(self.custom_rec), ['notes.csv'])
+        self.assertFalse(os.path.exists(c) or os.path.exists(r))           # emptied folders are removed
+        self.assertTrue(os.path.isdir(self.docs))                          # still holds Backups
+
+
 class PathsTest(unittest.TestCase):
     def test_expected_values_follow_the_host_path_rules(self):
         # the code joins with os.path; on Windows that is ntpath (review_r1 finding 1): the expected

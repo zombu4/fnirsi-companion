@@ -4,13 +4,15 @@ Events       every meter event (LC1020E SL 10, 2C53T S2 4.12) and every program 
              and the lines of the previous runs from the event log (core.eventlog); the Events
              card of the Diagnostics view.
 Preferences  the keys of core.settings, each stored as soon as it is changed (the Settings view:
-             Folders, Recording, Connection, Updates, Appearance).
+             Folders, Recording, Connection, Updates, Appearance); on macOS and Linux also "Remove program data"
+             (core.datafolders, the two questions of the Windows uninstaller).
 Screenshot   the meter's screen (SCREENSHOT, both models; the port is held while it runs), shown
              and saved as PNG.
 """
 
 from __future__ import annotations
 
+import sys
 import time
 
 from PySide6.QtCore import Qt
@@ -18,7 +20,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QLabel, QLineEdit, QListWidget,
                                QProgressBar, QPushButton, QScrollArea, QVBoxLayout)
 
-from ...core import eventlog, settings as settings_mod
+from ...core import datafolders, eventlog, paths, settings as settings_mod
 from ..base import Page, row
 from ..widgets import Card, Segmented, label, set_kind
 
@@ -156,7 +158,14 @@ class PreferencesPage(Page):
 
         self.reset_button = QPushButton("Reset all preferences")
         self.reset_button.clicked.connect(self.reset_all)
-        self.body.addLayout(row(self.reset_button))
+        self.remove_button = None
+        if sys.platform != "win32":          # Windows: the uninstaller asks the same questions
+            self.remove_button = QPushButton("Remove program data…")
+            self.remove_button.setObjectName("remove_program_data")
+            self.remove_button.clicked.connect(self.remove_data)
+            self.body.addLayout(row(self.reset_button, self.remove_button))
+        else:
+            self.body.addLayout(row(self.reset_button))
         if s.problem:
             self.say(s.problem, error=True)
         self.body.addStretch(1)
@@ -220,6 +229,38 @@ class PreferencesPage(Page):
         self.bak_folder.setText(s.backups_folder())
         self.ctx.apply_theme()
         self.say("all preferences back to their defaults")
+
+    def remove_data(self) -> None:
+        """The two questions of the Windows uninstaller (core.datafolders), each answered No unless Yes is chosen."""
+        s = self.ctx.settings
+        own = datafolders.existing(datafolders.own_folders(s))
+        pairs = datafolders.user_folders(s)
+        users = datafolders.existing(pairs)
+        if not own and not users:
+            self.say("remove program data: none of the program's folders exists")
+            return
+        failed, removed = [], False
+        if own and self.ctx.asker("Remove program data", "Also remove the program's settings and cache?\n\n"
+                                  + "\n".join(own)):
+            failed += datafolders.remove_own(own)
+            removed = True
+        if users and self.ctx.asker(
+                "Remove program data",
+                "Also remove your recordings, calibration sessions, reference profiles and the BACKUPS OF YOUR "
+                "METERS' CALIBRATION in:\n\n" + "\n".join(users) + "\n\nThe backups are the only copy of each "
+                "meter's calibration, serial and options outside the meter.\n\nOnly the files and folders the "
+                "program created are removed; anything else in these folders stays."):
+            bad, stayed = datafolders.clean_user(pairs, paths.documents_dir())
+            failed += bad
+            removed = True
+            if stayed:
+                self.say("kept because they still hold other files: %s" % ", ".join(stayed))
+        if failed:
+            self.say("could not be removed (open in another program?): %s" % ", ".join(failed), error=True)
+        if removed:
+            self.say("program data removed; quit the program now (it writes its settings again when one changes)")
+        else:
+            self.say("remove program data: nothing removed")
 
 
 class ScreenshotPage(Page):

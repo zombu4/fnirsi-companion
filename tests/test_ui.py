@@ -529,6 +529,33 @@ class Lc1020ePages(Bench):
         pp.theme.setCurrentIndex(pp.theme.findData("dark"))
         self.assertEqual(self.settings.get("theme"), "dark")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows: the uninstaller asks these questions")
+    def test_remove_program_data_asks_twice_and_removes_only_its_own(self):
+        from unittest import mock
+        from fnirsi_companion.core import paths
+        d = self.tmp.name
+        docs, cache = os.path.join(d, "Documents", paths.APP_NAME), os.path.join(d, "cache", paths.APP_NAME)
+        with mock.patch.object(paths, "home", lambda: d), mock.patch.object(paths, "cache_dir", lambda: cache), \
+                mock.patch.object(paths, "documents_dir", lambda: docs):
+            os.makedirs(cache)
+            os.makedirs(os.path.join(d, "rec"), exist_ok=True)
+            own = os.path.join(d, "rec", "LC1020E_1.csv")
+            mine = os.path.join(d, "rec", "notes.csv")
+            for f in (own, mine):
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            self.yes_no = [False, True]                       # keep settings and cache, remove the user data
+            self.asked.clear()
+            self.win.prefs.remove_button.click()
+            self.assertEqual([t for t, _ in self.asked], ["Remove program data"] * 2)
+            self.assertIn("settings and cache", self.asked[0][1])
+            self.assertIn(cache, self.asked[0][1])
+            self.assertIn("BACKUPS OF YOUR METERS' CALIBRATION", self.asked[1][1])
+            self.assertTrue(os.path.isdir(cache) and os.path.isfile(self.settings.path))
+            self.assertFalse(os.path.exists(own))
+            self.assertTrue(os.path.isfile(mine))
+            self.assertTrue(any("kept because they still hold other files" in t for t in self.win.events.lines()))
+
     def test_calibration_started_on_the_meter_shows_its_end(self):
         # SL 5.3.3 / 7.3 / 10: a calibration started by KEY 0x008 on item 5 or the meter's keys
         # has no CALIBRATE answer; its CALIBRATION event with status 2 or 3 is the result
