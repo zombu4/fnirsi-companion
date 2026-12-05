@@ -3,15 +3,16 @@
 #   pwsh -File packaging\ocr\build_tesseract.ps1 OUT_DIR
 #
 # The Windows counterpart of build_tesseract.sh, with the same pinned sources and the same options (see the header of
-# build_tesseract.sh for each option and why).  Builds with CMake's "Visual Studio 17 2022" generator for x64, Release,
+# build_tesseract.sh for each option and why).  Builds with CMake's Visual Studio generator of the newest Visual Studio
+# that has the x64 C++ tools (vswhere names its major version, `cmake --help` the generator of that version), x64, Release,
 # every library static and every part with the static C / C++ runtime (/MT: CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded,
 # applied to Leptonica, whose cmake_minimum_required is 3.10, through CMAKE_POLICY_DEFAULT_CMP0091 NEW; Tesseract's
 # own switch for it is WIN32_MT_BUILD), so tesseract.exe needs no Visual C++ runtime on the user's machine.
 # Leptonica's SW_BUILD defaults to ON on Windows (its CMakeLists.txt) and is turned off.
 # Output, as the package build takes it through OCR_DIR (packaging/companion.spec):
 #   OUT_DIR\tesseract.exe, OUT_DIR\tessdata\eng.traineddata, OUT_DIR\tessdata\configs\
-# Needs: CMake 3.22 or later and Visual Studio 2022 with the C++ tools (both on GitHub's windows-2025 runner),
-# tar.exe (part of Windows, %SystemRoot%\System32).
+# Needs: CMake 3.22 or later that knows the installed Visual Studio, Visual Studio 2022 or later with the C++ tools
+# (vswhere.exe in its Installer folder), tar.exe (part of Windows, %SystemRoot%\System32).
 param([Parameter(Mandatory = $true)][string]$Out)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -41,10 +42,26 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "build_tesseract: $Exe $($Arguments -join ' ') ended with status $LASTEXITCODE" }
 }
 
+# The Visual Studio generator: the newest installation with the x64 C++ tools (vswhere), and the generator of CMake's
+# list whose major version is that installation's ("Visual Studio 17 2022" for 17.x).
+function Get-VsGenerator {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $vswhere)) { throw "build_tesseract: $vswhere not found (no Visual Studio installer)" }
+    $ver = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -property installationVersion
+    if ($LASTEXITCODE -ne 0 -or -not $ver) { throw 'build_tesseract: no Visual Studio with the x64 C++ tools' }
+    $major = ([string]$ver).Trim().Split('.')[0]
+    $help = (& cmake --help) -join "`n"
+    $m = [regex]::Match($help, "(?m)^\W*(Visual Studio $major \d{4})\b")
+    if (-not $m.Success) { throw "build_tesseract: CMake $(& cmake --version | Select-Object -First 1) has no generator for Visual Studio $major ($ver)" }
+    Write-Host "build_tesseract: Visual Studio $ver, generator '$($m.Groups[1].Value)'"
+    return $m.Groups[1].Value
+}
+
 # Configure, build and install one source tree into $Prefix (Release, static, /MT).
 function Build-Part([string]$Src, [string]$Name, [string[]]$Options) {
     $bld = Join-Path $Work "build-$Name"
-    $common = @('-S', $Src, '-B', $bld, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+    $common = @('-S', $Src, '-B', $bld, '-G', $Generator, '-A', 'x64',
                 "-DCMAKE_INSTALL_PREFIX=$Prefix", '-DCMAKE_INSTALL_LIBDIR=lib',
                 '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded')
     Invoke-Checked 'cmake' ($common + $Options)
@@ -53,6 +70,7 @@ function Build-Part([string]$Src, [string]$Name, [string[]]$Options) {
 }
 
 try {
+    $Generator = Get-VsGenerator
     foreach ($p in $Pins) {
         $file = Join-Path $Work $p.Name
         Invoke-WebRequest -Uri $p.Url -OutFile $file -MaximumRetryCount 3 -RetryIntervalSec 5

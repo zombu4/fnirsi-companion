@@ -328,7 +328,7 @@ OCR_DIR=$PWD/ocr APP_ICON=$PWD/build/icons/fnirsi-companion.icns pyinstaller --n
 
 `build_tesseract.sh` / `.ps1` download the pinned sources of zlib, libpng, Leptonica and Tesseract and the English
 model of tessdata_fast, check each against its SHA-256 and build a Tesseract that links only the system's C / C++
-runtime (CMake 3.22 or later and a C / C++ compiler needed; on Windows Visual Studio 2022 with the C++ tools). The
+runtime (CMake 3.22 or later and a C / C++ compiler needed; on Windows Visual Studio 2022 or later with the C++ tools). The
 package build stops without `OCR_DIR`.
 
 Then `packaging/make_dmg.sh` (macOS), `packaging/windows/fnirsi_companion.iss` with Inno Setup (Windows),
