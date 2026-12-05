@@ -116,8 +116,11 @@ def ocr_tsv(png: bytes, psm: int = 6, timeout: float = TIMEOUT_S, engine: tuple 
         src = Path(tmp) / "sheet.png"
         src.write_bytes(png)
         try:
+            # stdin from the null device (a windowed program has none); on Windows no console window opens
             proc = subprocess.run([str(exe), str(src), "stdout", "--psm", str(int(psm)), "-l", "eng", "tsv"],
-                                  capture_output=True, timeout=timeout, env=env, shell=False, check=False)
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=env,
+                                  shell=False, check=False,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired:
             raise OcrError("the OCR engine took longer than %g s" % timeout) from None
         except OSError as e:

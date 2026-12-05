@@ -221,8 +221,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -I .github/scripts/smoke.py --ocr $dir
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # a windowed program: Start-Process waits for it and gives its exit status (0 = "99.986" read back)
-          $p = Start-Process -FilePath (Join-Path $dir "fnirsi-companion.exe") -ArgumentList "--ocr-selftest" -Wait -PassThru
+          # a windowed program: Start-Process waits for it and gives its exit status (0 = "99.986" read back); it has
+          # no output to print to, so its result line goes to a file
+          $rep = Join-Path $env:RUNNER_TEMP "ocr-selftest.txt"
+          $p = Start-Process -FilePath (Join-Path $dir "fnirsi-companion.exe") -ArgumentList "--ocr-selftest", "`"$rep`"" -Wait -PassThru
+          if (Test-Path $rep) { Get-Content $rep } else { Write-Host "no result file $rep" }
           Write-Host "ocr-selftest exit status $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { exit 1 }
       - name: Silent uninstall removes the program and keeps the user data

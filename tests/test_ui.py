@@ -306,6 +306,9 @@ class DetectAndSwitch(Bench):
         a = main_mod.parse_args(["--no-autoconnect", "--config-dir", "/x"])
         self.assertTrue(a.no_autoconnect)
         self.assertEqual(a.config_dir, "/x")
+        self.assertIsNone(a.ocr_selftest)                                 # not asked
+        self.assertEqual(main_mod.parse_args(["--ocr-selftest"]).ocr_selftest, "")
+        self.assertEqual(main_mod.parse_args(["--ocr-selftest", "r.txt"]).ocr_selftest, "r.txt")
 
     # review_r1 finding 12
     def cancellable_job(self, started):

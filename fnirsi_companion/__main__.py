@@ -1,12 +1,14 @@
-"""Start of the program: python -m fnirsi_companion [--no-autoconnect] [--config-dir DIR] [--ocr-selftest].
+"""Start of the program: python -m fnirsi_companion [--no-autoconnect] [--config-dir DIR] [--ocr-selftest [FILE]].
 
 --no-autoconnect   no meter is opened by itself; the device bar's Connect opens the chosen one
                    (a meter the user opened is still followed across its restarts).
 --config-dir DIR   settings.json, events.log and the release cache in DIR instead of the user's
                    folders (core.paths), for tests and portable use.
---ocr-selftest     no window: finds the OCR engine (core.sheet_ocr.find_tesseract; in a packaged program only the
+--ocr-selftest [FILE]
+                   no window: finds the OCR engine (core.sheet_ocr.find_tesseract; in a packaged program only the
                    engine packaged with it), lets it read a rendered line "99.986" and exits 0 when it reads it
-                   back, else 1 (the package smoke test, .github/workflows/build.yml).
+                   back, else 1 (the package smoke test, .github/workflows/build.yml). Its result line is printed
+                   and, with FILE, also written there (a windowed Windows program has no output to print to).
 """
 
 from __future__ import annotations
@@ -23,28 +25,39 @@ def parse_args(argv):
                     help="do not open a meter by itself")
     ap.add_argument("--config-dir", metavar="DIR",
                     help="folder of settings.json, events.log and the release cache")
-    ap.add_argument("--ocr-selftest", action="store_true",
-                    help="check the OCR engine on a rendered number and exit")
+    ap.add_argument("--ocr-selftest", nargs="?", const="", default=None, metavar="FILE",
+                    help="check the OCR engine on a rendered number and exit (result also written to FILE)")
     return ap.parse_args(argv)
 
 
-def ocr_selftest() -> int:
-    """Renders "99.986" into a PNG with Qt (offscreen when no platform is set), reads it with the OCR engine and
-    prints what it found. 0 when the text comes back, 1 otherwise (no engine, a failure or another reading). A
-    packaged program accepts only its own engine, so an engine installed on the machine cannot hide a broken
-    package."""
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+def ocr_selftest(report: str = "") -> int:
+    """Renders "99.986" into a PNG with Qt, reads it with the OCR engine and reports what it found (printed, and
+    written to `report` when given). 0 when the text comes back, 1 otherwise (no engine, a failure or another
+    reading). A packaged program accepts only its own engine, so an engine installed on the machine cannot hide a
+    broken package. Qt runs on the system's own platform; only Linux without a display gets "offscreen"."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
     from PySide6.QtGui import QFont, QGuiApplication, QImage, QPainter
 
     from .core import sheet_ocr
 
+    def say(line: str, code: int) -> int:
+        if sys.stdout is not None:
+            print(line)
+        if report:
+            try:
+                with open(report, "w", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                return 1
+        return code
+
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
     frozen = getattr(sys, "frozen", False)
     engine = sheet_ocr.bundled_tesseract() if frozen else sheet_ocr.find_tesseract()
     if engine is None:
-        print("ocr-selftest: no OCR engine found%s" % (" in the package" if frozen else ""))
-        return 1
+        return say("ocr-selftest: no OCR engine found%s" % (" in the package" if frozen else ""), 1)
     img = QImage(480, 120, QImage.Format_RGB32)
     img.fill(Qt.white)
     p = QPainter(img)
@@ -54,6 +67,9 @@ def ocr_selftest() -> int:
     p.setPen(Qt.black)
     p.drawText(img.rect(), Qt.AlignCenter, "99.986")
     p.end()
+    ink = sum(1 for y in range(0, img.height(), 2) for x in range(0, img.width(), 2)
+              if img.pixelColor(x, y).lightness() < 128)        # drawn text: dark pixels of every second row / column
+    where = "platform %s, font %r, %d dark sample pixels" % (QGuiApplication.platformName(), f.family(), ink)
     data = QByteArray()
     buf = QBuffer(data)
     buf.open(QIODevice.WriteOnly)
@@ -62,19 +78,18 @@ def ocr_selftest() -> int:
     try:
         words = sheet_ocr.ocr_tsv(bytes(data), psm=7, engine=engine)
     except sheet_ocr.OcrError as e:
-        print("ocr-selftest: engine %s: %s" % (engine[0], e))
-        return 1
+        return say("ocr-selftest: engine %s (%s): %s" % (engine[0], where, e), 1)
     text = " ".join(w.text for w in words)
     ok = "99.986" in text
-    print("ocr-selftest: engine %s, read %r: %s" % (engine[0], text, "OK" if ok else "FAILED"))
     del app
-    return 0 if ok else 1
+    return say("ocr-selftest: engine %s (%s), read %r: %s" % (engine[0], where, text, "OK" if ok else "FAILED"),
+               0 if ok else 1)
 
 
 def main(argv=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    if args.ocr_selftest:
-        return ocr_selftest()
+    if args.ocr_selftest is not None:
+        return ocr_selftest(args.ocr_selftest)
     from PySide6.QtWidgets import QApplication
 
     from . import __version__
