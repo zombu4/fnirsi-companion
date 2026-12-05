@@ -2,4 +2,4 @@
 firmware. It finds the meter on USB, talks to it over its serial control channel and shows the
 pages of the attached model."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.2.0 - unreleased
+## 0.2.0 - 2026-12-05
+
+- LC1020E: calibration wizard (sidebar "Calibrate"), a gain calibration with known resistors in about 30 minutes:
+  meter check, references (a DMMCheck Plus certificate typed or read from a photo, your own resistors read with a
+  multimeter whose stated accuracy decides what may be written, or a health check without known values that never
+  writes), the run with the short / open / short, the fit with its report, the write with backups, typed OK and
+  read-back, the short and open taken again, the after-check table and a summary. After an error the write is never
+  sent again by itself; an interrupted session can be finished later. Guide in the README.
+- Certificate OCR: Tesseract is part of every package (Windows installer, macOS disk image, AppImage, .deb), built
+  from pinned sources; `--ocr-selftest [FILE]` checks that a package reads with its own engine.
+- Settings > Remove program data (macOS, Linux) and the Windows uninstaller ask the same two questions; only files
+  and folders the program created are removed, never the backups without a Yes.
 
 - New look after the 121GW Companion: sidebar with painted icons instead of tabs, a header with firmware, bootloader,
   port and status chips, cards instead of group boxes, a painted seven-segment LCD on the Live page with the meter's
@@ -18,13 +29,10 @@
   as "unspecified") and the save result 9 "unchanged". Firmware without the bits keeps its 64-byte MEASURE and
   29-byte COMPARE records.
 - LC1020E: supports the own calibration area of the new firmware (INFO capability bit 26, commands 0x30 to 0x37,
-  event 0x98 OCAL_CHANGED, MEASURE byte 65). New page "Gain calibration" (Meter settings): the reference resistors
-  with their typed values and uncertainties, a run per resistor through the lock (autoranged cell and neighbours
-  per frequency and level, with a progress bar), the short and open steps, the solver (weighted least squares of
-  log magnitude and phase per frequency, anchors referred back through the fitted factors, identifiability bits,
-  residual checks per frequency and level, all-or-nothing per frequency) with its report, and Write GAIN with the
-  typed OK; cards "Constants" (CLIP from lock sweeps, SETTLE from settle traces, both editable) and "Level monitor"
-  (the DMM's AC volts per frequency give kV; the I check line). The LCR page shows Vac / Iac from MONITOR
+  event 0x98 OCAL_CHANGED, MEASURE byte 65). New page "Calibration area (advanced)" (Meter settings): the area's
+  OCAL_INFO (active record, sections, retake prompt), cards "Constants" (CLIP from lock sweeps, SETTLE from settle
+  traces, both editable) and "Level monitor" (the DMM's AC volts per frequency give kV; the I check line); the gain
+  factors themselves come from the calibration wizard. The LCR page shows Vac / Iac from MONITOR
   ("uncalibrated" without a calibration) and the "gain cal" mark of the MEASURE flags with a warning for a
   frequency whose cell is not calibrated. The Backup page lists the .ocal files (both area slots, bound to the
   meter's UID), restores one record (another UID in the name or the record is refused), shows OCAL_INFO and
