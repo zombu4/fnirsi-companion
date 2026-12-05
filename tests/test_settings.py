@@ -41,6 +41,26 @@ class SettingsTest(unittest.TestCase):
                                                                                'daily', False))
         self.assertFalse(os.path.exists(self.path + '.part'))
 
+    def test_data_folders_file_lists_every_folder(self):
+        s = settings.Settings(self.path)
+        s.set('recordings_folder', os.path.join(self.tmp.name, 'rec'))
+        target = os.path.join(os.path.dirname(self.path), 'data_folders.txt')
+        with open(target, encoding='utf-8') as f:
+            lines = [ln.rstrip('\r\n').split('\t') for ln in f]
+        self.assertEqual([k for k, _ in lines], ['config', 'cache', 'backups', 'recordings', 'calibrations',
+                                                 'references'])
+        d = dict(lines)
+        self.assertEqual(d['config'], os.path.dirname(os.path.abspath(self.path)))
+        self.assertEqual(d['recordings'], os.path.join(self.tmp.name, 'rec'))
+        self.assertEqual((d['cache'], d['backups'], d['calibrations'], d['references']),
+                         (paths.cache_dir(), s.backups_folder(), s.calibrations_folder(), s.references_folder()))
+        self.assertFalse(os.path.exists(target + '.part'))
+
+    def test_data_folders_failure_is_returned_not_raised(self):
+        s = settings.Settings(self.path)
+        os.makedirs(os.path.join(os.path.dirname(self.path), 'data_folders.txt'))     # a folder in the file's place
+        self.assertIn('data_folders.txt not written', s.write_data_folders())
+
     def test_refuses_bad_values(self):
         s = settings.Settings(self.path)
         for k, v in (('theme', 'blue'), ('csv_separator', '\t'), ('update_check', 'hourly'), ('let_2c53t_sleep', 1),

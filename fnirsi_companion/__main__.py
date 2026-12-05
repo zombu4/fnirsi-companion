@@ -1,9 +1,12 @@
-"""Start of the program: python -m fnirsi_companion [--no-autoconnect] [--config-dir DIR].
+"""Start of the program: python -m fnirsi_companion [--no-autoconnect] [--config-dir DIR] [--ocr-selftest].
 
 --no-autoconnect   no meter is opened by itself; the device bar's Connect opens the chosen one
                    (a meter the user opened is still followed across its restarts).
 --config-dir DIR   settings.json, events.log and the release cache in DIR instead of the user's
                    folders (core.paths), for tests and portable use.
+--ocr-selftest     no window: finds the OCR engine (core.sheet_ocr.find_tesseract; in a packaged program only the
+                   engine packaged with it), lets it read a rendered line "99.986" and exits 0 when it reads it
+                   back, else 1 (the package smoke test, .github/workflows/build.yml).
 """
 
 from __future__ import annotations
@@ -20,11 +23,58 @@ def parse_args(argv):
                     help="do not open a meter by itself")
     ap.add_argument("--config-dir", metavar="DIR",
                     help="folder of settings.json, events.log and the release cache")
+    ap.add_argument("--ocr-selftest", action="store_true",
+                    help="check the OCR engine on a rendered number and exit")
     return ap.parse_args(argv)
+
+
+def ocr_selftest() -> int:
+    """Renders "99.986" into a PNG with Qt (offscreen when no platform is set), reads it with the OCR engine and
+    prints what it found. 0 when the text comes back, 1 otherwise (no engine, a failure or another reading). A
+    packaged program accepts only its own engine, so an engine installed on the machine cannot hide a broken
+    package."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+    from PySide6.QtGui import QFont, QGuiApplication, QImage, QPainter
+
+    from .core import sheet_ocr
+
+    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    frozen = getattr(sys, "frozen", False)
+    engine = sheet_ocr.bundled_tesseract() if frozen else sheet_ocr.find_tesseract()
+    if engine is None:
+        print("ocr-selftest: no OCR engine found%s" % (" in the package" if frozen else ""))
+        return 1
+    img = QImage(480, 120, QImage.Format_RGB32)
+    img.fill(Qt.white)
+    p = QPainter(img)
+    f = QFont()
+    f.setPixelSize(64)
+    p.setFont(f)
+    p.setPen(Qt.black)
+    p.drawText(img.rect(), Qt.AlignCenter, "99.986")
+    p.end()
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    buf.close()
+    try:
+        words = sheet_ocr.ocr_tsv(bytes(data), psm=7, engine=engine)
+    except sheet_ocr.OcrError as e:
+        print("ocr-selftest: engine %s: %s" % (engine[0], e))
+        return 1
+    text = " ".join(w.text for w in words)
+    ok = "99.986" in text
+    print("ocr-selftest: engine %s, read %r: %s" % (engine[0], text, "OK" if ok else "FAILED"))
+    del app
+    return 0 if ok else 1
 
 
 def main(argv=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.ocr_selftest:
+        return ocr_selftest()
     from PySide6.QtWidgets import QApplication
 
     from . import __version__
@@ -54,6 +104,10 @@ def main(argv=None) -> int:
     log.on_error = win.note
     if settings.problem:
         win.note(settings.problem)
+    if not args.config_dir:
+        problem = settings.write_data_folders()       # the uninstaller's list of the user's data folders
+        if problem:
+            win.note(problem)
     win.resize(1200, 860)
     win.show()
     watcher.start()

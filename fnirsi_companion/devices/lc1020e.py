@@ -63,7 +63,9 @@ UPDATE_MODE, BOOT_BEGIN, BOOT_DATA, BOOT_END, BOOT_INSTALL, BOOT_STATUS = \
 # Own calibration area (OCD = OWN_CAL_DESIGN.md of the LC1020E repository, section 4)
 OCAL_INFO, OCAL_READ, OCAL_WRITE, OCAL_ROLLBACK = 0x30, 0x31, 0x32, 0x33
 OCAL_LOCK, OCAL_RAW, OCAL_TRACE, MONITOR = 0x34, 0x35, 0x36, 0x37
-OCAL_COMMANDS = tuple(range(0x30, 0x38))
+OCAL_LEVEL = 0x38                # LC1020E tools/lc1020e.py command table: the DAC test amplitude while
+                                 # locked (f32 volts, 0 = off), capability bit 28
+OCAL_COMMANDS = tuple(range(0x30, 0x39))
 
 # Events (SL 10)
 EV_KEY, EV_SCREEN_CHANGED, EV_SETTING_CHANGED, EV_POWERED_OFF = 0x90, 0x91, 0x93, 0x94
@@ -99,6 +101,7 @@ CAP_CAL_SWEEP = 25               # SL 5.3.3 / 14: the own calibration sweep: CAL
                                  # (failed point, reason), waits up to 360 s; the CALIBRATION step is
                                  # 3 x the points done + the windows held for the point in progress
 CAP_OCAL = 26                    # OCD 4.3 (binding decision: bit 26): OCAL_*, MONITOR, MEASURE byte 65
+CAP_OLEVEL = 28                  # LC1020E tools/lc1020e.py CAP_OLEVEL: OCAL_LEVEL, OCAL_RAW bytes 60..63
 
 STATUS_NAME = {0: "OK", 1: "unknown command", 2: "bad length or argument", 3: "not allowed now",
                4: "busy", 5: "storage error", 6: "refused for safety",
@@ -234,6 +237,7 @@ COMMANDS: dict[int, Command] = {c.code: c for c in [
     _cmd(OCAL_RAW, "OCAL_RAW", CAP_OCAL),
     _cmd(OCAL_TRACE, "OCAL_TRACE", CAP_OCAL),
     _cmd(MONITOR, "MONITOR", CAP_OCAL),
+    _cmd(OCAL_LEVEL, "OCAL_LEVEL", CAP_OLEVEL),             # RAM only; 0 V ends the test amplitude
 ]}
 
 
@@ -726,6 +730,9 @@ OCAL_INFO_FLAGS = ["record active", "slot 0 valid", "slot 1 valid", "newer forma
 OCAL_FLAG_GAIN, OCAL_FLAG_GAIN_MISSING, OCAL_FLAG_LOCK, OCAL_FLAG_RETAKE = 1, 2, 4, 8
 # OCAL_RAW flags byte (OCD 4.1 0x35)
 RAW_SATURATED, RAW_OVERLOAD = 1, 2
+# OCAL_RAW byte 22 (LC1020E tools/lc1020e.py RAW_CLASS, RAW_REF_I): bit 0 the window's class (1 resolved,
+# 0 noise-limited), bit 1 the reference channel is I
+RAW_CLASS, RAW_REF_I = 0x01, 0x02
 # MONITOR flags (OCD 4.1 0x37)
 MON_V_CALIBRATED, MON_GAIN_APPLIED, MON_NO_READING, MON_LOCK = 1, 2, 4, 8
 # OCAL_TRACE
@@ -1156,7 +1163,10 @@ def parse_ocal_info(d: bytes) -> OcalInfo:
 
 @dataclass
 class OcalRaw:
-    """OCAL_RAW record of the last closed window, 64 bytes (OCD 2.2, 4.1 0x35)."""
+    """OCAL_RAW record of the last closed window, 64 bytes (OCD 2.2, 4.1 0x35). `cls` is the whole
+    byte 22; its bit 0 is the window's class (`klass`) and its bit 1 the reference channel (`ref_i`),
+    as LC1020E tools/lc1020e.py OcalRaw reads them. `tamp` is bytes 60..63: the OCAL_LEVEL amplitude
+    of the DAC table in use (capability bit 28; 0 = the level; before bit 28 the pad, 0)."""
     window: int
     c5: int
     c6: int
@@ -1180,12 +1190,23 @@ class OcalRaw:
     max2: int
     min2: int
     mid2: int
+    tamp: float = 0.0
     raw: bytes = field(default=b"", repr=False)
     SIZE = 64
 
     @property
     def cell(self) -> tuple:
         return (self.c5, self.c6, self.c8)
+
+    @property
+    def klass(self) -> int:
+        """Bit 0 of byte 22: 1 resolved, 0 noise-limited."""
+        return self.cls & RAW_CLASS
+
+    @property
+    def ref_i(self) -> int:
+        """Bit 1 of byte 22: 1 when the window's reference channel is I."""
+        return (self.cls >> 1) & 1
 
     @property
     def locked(self) -> bool:
@@ -1215,7 +1236,7 @@ class OcalRaw:
 
 def parse_ocal_raw(d: bytes) -> OcalRaw:
     _short("OCAL_RAW", d, OcalRaw.SIZE)
-    v = struct.unpack_from("<IBBBBIffHBBffffffHHHHHH", d)
+    v = struct.unpack_from("<IBBBBIffHBBffffffHHHHHHf", d)
     return OcalRaw(*v, raw=bytes(d[:OcalRaw.SIZE]))
 
 

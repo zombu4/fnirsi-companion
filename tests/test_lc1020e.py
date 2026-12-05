@@ -139,6 +139,7 @@ class SpecTable(unittest.TestCase):
             19: ["FACTORY_MODE"], 20: ["SETUP_LANGUAGE"], 23: ["TOLERANCE_SET"],
             26: ["OCAL_INFO", "OCAL_READ", "OCAL_WRITE", "OCAL_ROLLBACK", "OCAL_LOCK", "OCAL_RAW",
                  "OCAL_TRACE", "MONITOR"],
+            28: ["OCAL_LEVEL"],
         }
         by_name = {c.name: c for c in lc.COMMANDS.values()}
         seen = set()
@@ -2379,11 +2380,12 @@ class OcalCommands(unittest.TestCase):
 
 
 class OcalProcedures(unittest.TestCase):
-    """The collection procedures of core/ocal_run.py against the fake meter."""
+    """The measurement procedures of core/ocal_constants.py (the constants card of the calibration area page)
+    against the fake meter."""
 
     def setUp(self):
-        from fnirsi_companion.core import ocal_run, ocal_solve
-        self.run, self.solve = ocal_run, ocal_solve
+        from fnirsi_companion.core import ocal_constants
+        self.run = self.solve = ocal_constants
         self.b = Bench(self, caps=fk.OCAL_CAPS)
 
     def test_meter_points(self):
@@ -2393,56 +2395,6 @@ class OcalProcedures(unittest.TestCase):
         self.assertEqual([i for _v, i in levels], [0, 1])
         self.assertAlmostEqual(levels[0][0], 0.1, places=6)
         self.assertAlmostEqual(levels[1][0], 0.6, places=6)
-
-    def test_cells(self):
-        near = self.run.neighbour_cells((2, 2, 1))
-        self.assertEqual(len(near), 10)                       # c8 +-1, c5 +-1 +-2, c6 +-1 +-2: all exist
-        self.assertEqual(len(self.run.neighbour_cells((0, 0, 0))), 5)       # only the positive steps
-        self.assertEqual(len(self.run.neighbour_cells((7, 7, 3))), 5)
-        self.assertEqual(self.run.nearest_cell((2, 2, 0), {(5, 5, 3), (3, 2, 0)}), (3, 2, 0))
-        self.assertEqual(self.run.nearest_cell((2, 2, 0), {(2, 2, 0), (3, 2, 0)}), (2, 2, 0))
-        self.assertEqual(self.run.nearest_cell((2, 2, 0), set()), (2, 2, 0))
-
-    def test_collect_a_resistor(self):
-        progress = []
-        windows, notes = self.run.collect_resistor(self.b.dev, 3, lambda f, t: progress.append((f, t)))
-        # 6 frequencies x 2 levels = 12 points; each: the autoranged cell (2, 2, 1) + its 10 neighbours
-        self.assertEqual((len(windows), len(notes)), (132, 0))
-        self.assertEqual(sum(w.autoranged for w in windows), 12)
-        self.assertTrue(all(w.znom == 1000 and w.resistor == 3 for w in windows))
-        self.assertEqual({w.cell for w in windows if w.autoranged}, {(2, 2, 1)})
-        self.assertEqual({w.fi for w in windows}, {0, 1, 2, 3, 4, 5})
-        self.assertAlmostEqual(windows[0].var, 2 / 4e6 / 1920, delta=1e-15)
-        self.assertIsNone(self.b.meter.lock)                                  # released at the end
-        self.assertEqual(progress[-1][0], 1.0)
-
-    def test_weak_and_saturated_cells_are_dropped(self):
-        self.b.meter.weak_cells = {(3, 2, 1)}                                # 100 counts: below 300
-        windows, notes = self.run.collect_resistor(self.b.dev, 0)
-        self.assertEqual((len(windows), len(notes)), (120, 0))               # 12 points x (1 + 9)
-        self.assertNotIn((3, 2, 1), {w.cell for w in windows})
-        self.b.meter.weak_cells = set()
-        self.b.meter.saturated_cells = {(2, 2, 1)}                           # the autoranged cell
-        windows, notes = self.run.collect_resistor(self.b.dev, 0)
-        self.assertEqual((len(windows), len(notes)), (120, 12))              # no autoranged window, a note each
-        self.assertFalse(any(w.autoranged for w in windows))
-
-    def test_short_and_open(self):
-        self.b.meter.dut_fn = lambda hz: 0.05 + 0.01j                        # the short bar; |Z| < 300: c8 0
-        windows, notes = self.run.collect_shortopen(self.b.dev, "short", 2)
-        self.assertEqual((len(windows), len(notes)), (96, 0))                # 12 points x 8 windows
-        self.assertTrue(all(w.kind == "short" and w.take == 2 and w.cell == (2, 2, 0) for w in windows))
-        self.assertAlmostEqual(windows[0].znom.real, 0.05, places=6)
-        self.assertAlmostEqual(windows[0].znom.imag, 0.01, places=6)
-        windows, notes = self.run.collect_shortopen(self.b.dev, "short", 1, {(5, 5, 3)})
-        self.assertEqual((len(windows), len(notes)), (96, 12))
-        self.assertEqual({w.cell for w in windows}, {(5, 5, 3)})
-        self.b.meter.saturated_cells = {(2, 2, 0)}
-        windows, notes = self.run.collect_shortopen(self.b.dev, "open", 1)
-        self.assertEqual((len(windows), len(notes)), (0, 12))
-        with self.assertRaises(ValueError):
-            self.run.collect_shortopen(self.b.dev, "other")
-        self.assertIsNone(self.b.meter.lock)
 
     def test_clip_sweep(self):
         obs = self.run.sweep_clip(self.b.dev)
@@ -2459,7 +2411,7 @@ class OcalProcedures(unittest.TestCase):
         for kind in (1, 2, 6):                    # the fake offers LCR_TABLES lists 1..3 only (no bias, speed)
             trace, ms = self.run.measure_trace(self.b.dev, kind, 2)
             self.assertEqual((trace.kind, len(trace.entries)), (kind, 32))
-            self.assertEqual(ms, 55)          # derived in test_ocal_solve (tau 4 acquisitions of 5 ms)
+            self.assertEqual(ms, 55)          # derived in test_ocal_constants (tau 4 acquisitions of 5 ms)
             self.assertEqual(self.b.meter.trace["state"], 0)                  # disarmed
             self.assertIsNone(self.b.meter.lock)
         for kind in (0, 5, 7):

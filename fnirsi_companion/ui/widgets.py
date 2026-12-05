@@ -1062,6 +1062,12 @@ def icon_path(kind: str) -> tuple[QPainterPath, QPainterPath | None]:
             pts.append((12 + rad * math.cos(a), 12 + rad * math.sin(a)))
         _poly(s, *pts, pts[0])
         s.addEllipse(QPointF(12, 12), 3, 3)
+    elif kind == "calibrate":                # calibration wizard: a dial with tick marks and a check
+        s.addEllipse(QPointF(12, 12), 9, 9)
+        _poly(s, (12, 3), (12, 6))
+        _poly(s, (3, 12), (6, 12))
+        _poly(s, (18, 12), (21, 12))
+        _poly(s, (8, 12.5), (11, 15.5), (16.5, 9))
     elif kind == "drive":                    # update drive
         s.addRoundedRect(QRectF(3, 11, 18, 8), 2, 2)
         _poly(s, (12, 2.5), (12, 8.5))

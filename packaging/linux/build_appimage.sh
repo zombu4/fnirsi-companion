@@ -6,7 +6,9 @@
 # Qt's xcb platform plug-in needs libxcb-cursor.so.0 (package libxcb-cursor0), which many desktops do not have
 # installed: it is copied into the program folder, with the libxcb-* libraries it needs that are not already there.  The
 # build machine must have libxcb-cursor0 installed (apt install libxcb-cursor0).  The udev rule is placed in the
-# documentation folder; the AppImage cannot install it (see README.md).
+# documentation folder; the AppImage cannot install it (see README.md).  The OCR engine comes with the PyInstaller folder
+# (_internal/ocr, packaging/companion.spec); it is checked here to link nothing outside the C / C++ runtime, so the
+# AppImage runs it on a machine without Tesseract's libraries.
 set -eu
 src=${1:?usage: build_appimage.sh DIST_DIR THIRD_PARTY.txt OUT.AppImage ICON.png APPIMAGETOOL}
 third=${2:?}
@@ -36,6 +38,14 @@ for lib in "$cursor" $(ldd "$cursor" | awk '/libxcb-[^ ]* => \// {print $3}'); d
     [ -e "$libdir/$(basename "$lib")" ] || cp -L "$lib" "$libdir/"
 done
 [ -f "$libdir/libxcb-cursor.so.0" ] || { echo "build_appimage: libxcb-cursor.so.0 not in $libdir" >&2; exit 1; }
+
+# the OCR engine: present, executable, and linked only against the C / C++ runtime
+engine="$libdir/ocr/tesseract"
+[ -x "$engine" ] || { echo "build_appimage: no OCR engine at $engine" >&2; exit 1; }
+[ -f "$libdir/ocr/tessdata/eng.traineddata" ] || { echo "build_appimage: no eng.traineddata in $libdir/ocr/tessdata" >&2; exit 1; }
+bad=$(ldd "$engine" | awk '{print $1}' | grep -v -E \
+      '^(linux-vdso\.so\.1|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|/lib6?4?/ld-linux-x86-64\.so\.2)$' || true)
+[ -z "$bad" ] || { echo "build_appimage: the OCR engine links libraries outside the C / C++ runtime:" >&2; echo "$bad" >&2; exit 1; }
 
 cat > "$dir/fnirsi-companion.desktop" <<'DESK'
 [Desktop Entry]

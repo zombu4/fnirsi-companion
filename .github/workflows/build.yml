@@ -3,6 +3,14 @@
 # or a run started by hand.  Every package is started with --no-autoconnect (.github/scripts/smoke.py) before it is
 # uploaded.  On a tag the packages and their checksums are attached to the GitHub release of that tag.
 #
+# OCR engine: every package carries Tesseract (the photo scan of a reference certificate), built from pinned sources by
+# packaging/ocr/build_tesseract.sh (macOS, Linux) or build_tesseract.ps1 (Windows) into $OCR_DIR, which
+# packaging/companion.spec requires.  The result is cached under a key made of the two scripts' hash, the runner's OS
+# and its architecture (runner.arch; the macOS jobs also matrix.arch), so an engine built for one architecture is never
+# restored on the other.  smoke.py --ocr checks inside each finished package that the engine starts (--version) and
+# finds its English model (--list-langs).  The unit tests install the system's Tesseract on Linux and macOS, so the test
+# that runs the engine is not skipped there.
+#
 # macOS signing: Developer ID signing and notarization only when all five secrets exist: MACOS_CERT_P12 (the .p12 of the
 # Developer ID Application certificate and key, base64), MACOS_CERT_PASSWORD, NOTARY_KEY_P8 (App Store Connect API key,
 # base64), NOTARY_KEY_ID, NOTARY_ISSUER.  Without them the build is unsigned (the disk image carries the steps macOS asks
@@ -43,9 +51,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: System libraries Qt needs without a display (Linux)
+      - name: System libraries Qt needs without a display, and Tesseract (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libglib2.0-0 libdbus-1-3 tesseract-ocr tesseract-ocr-eng
+      - name: Tesseract (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tesseract
       - name: Python packages
         run: python -m pip install -r requirements.txt
       - name: Unit tests (no meter)
@@ -63,6 +74,7 @@ jobs:
           - {runner: macos-15-intel, arch: x86_64}
     runs-on: ${{ matrix.runner }}
     env:
+      OCR_DIR: ${{ github.workspace }}/ocr
       SIGN: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.NOTARY_KEY_P8 != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER != '' }}
     steps:
       - uses: actions/checkout@v7
@@ -78,6 +90,17 @@ jobs:
           mkdir -p build
           python -I packaging/make_icons.py build/icons
           python -I packaging/third_party.py build/THIRD_PARTY_LICENSES.txt
+      - name: OCR engine (cache)
+        id: ocr-cache
+        uses: actions/cache@v6
+        with:
+          path: ocr
+          key: ocr-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('packaging/ocr/**') }}
+      - name: OCR engine (build)
+        if: steps.ocr-cache.outputs.cache-hit != 'true'
+        run: ARCH=${{ matrix.arch }} sh packaging/ocr/build_tesseract.sh "$OCR_DIR"
+      - name: OCR engine size
+        run: du -sh ocr
       - name: Application bundle
         run: APP_VERSION="$VER" APP_ICON="$PWD/build/icons/fnirsi-companion.icns" pyinstaller --noconfirm packaging/companion.spec
       - name: No signing secrets
@@ -112,6 +135,10 @@ jobs:
         run: sh packaging/sign_macos.sh "dist/FNIRSI Companion.app" "$SIGN_ID" "$SIGN_KC"
       - name: The bundle starts and ends
         run: python -I .github/scripts/smoke.py "dist/FNIRSI Companion.app/Contents/MacOS/fnirsi-companion"
+      - name: The OCR engine in the bundle starts
+        run: python -I .github/scripts/smoke.py --ocr "dist/FNIRSI Companion.app"
+      - name: The program reads a number with its bundled OCR engine
+        run: '"dist/FNIRSI Companion.app/Contents/MacOS/fnirsi-companion" --ocr-selftest'
       - name: Disk image
         run: SIGNED=$([ "$SIGN" = true ] && echo 1 || echo 0) sh packaging/make_dmg.sh "dist/FNIRSI Companion.app" build/THIRD_PARTY_LICENSES.txt "FNIRSI-Companion-$VER-macos-${{ matrix.arch }}.dmg"
       - name: Sign and notarize the disk image (stapled)
@@ -143,6 +170,8 @@ jobs:
     needs: tests
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
+    env:
+      OCR_DIR: ${{ github.workspace }}/ocr
     defaults:
       run:
         shell: bash
@@ -160,6 +189,18 @@ jobs:
           mkdir -p build
           python -I packaging/make_icons.py build/icons
           python -I packaging/third_party.py build/THIRD_PARTY_LICENSES.txt
+      - name: OCR engine (cache)
+        id: ocr-cache
+        uses: actions/cache@v6
+        with:
+          path: ocr
+          key: ocr-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ocr/**') }}
+      - name: OCR engine (build)
+        if: steps.ocr-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./packaging/ocr/build_tesseract.ps1 -Out $env:OCR_DIR
+      - name: OCR engine size
+        run: du -sh ocr
       - name: Program folder
         run: APP_VERSION="$VER" APP_ICON="$PWD/build/icons/fnirsi-companion.ico" pyinstaller --noconfirm packaging/companion.spec
       - name: Installer (Inno Setup)
@@ -178,6 +219,38 @@ jobs:
           Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir" -Wait
           python -I .github/scripts/smoke.py (Join-Path $dir "fnirsi-companion.exe")
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -I .github/scripts/smoke.py --ocr $dir
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # a windowed program: Start-Process waits for it and gives its exit status (0 = "99.986" read back)
+          $p = Start-Process -FilePath (Join-Path $dir "fnirsi-companion.exe") -ArgumentList "--ocr-selftest" -Wait -PassThru
+          Write-Host "ocr-selftest exit status $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Silent uninstall removes the program and keeps the user data
+        shell: pwsh
+        run: |
+          $dir = Join-Path $PWD "installed"
+          # one file in the settings folder and one meter backup in the default backups folder: user data that a
+          # silent uninstall must keep (packaging/windows/fnirsi_companion.iss)
+          $keep = @((Join-Path $env:APPDATA "FNIRSI Companion\ci-keep.txt"),
+                    (Join-Path $env:USERPROFILE "Documents\FNIRSI Companion\Backups\LC1020E-0123456789ABCDEF01234567\ci-keep.json"))
+          foreach ($f in $keep) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null
+            Set-Content -Path $f -Value "kept"
+          }
+          $unins = Get-ChildItem (Join-Path $dir "unins*.exe") | Select-Object -First 1
+          if (-not $unins) { Write-Host "no uninstaller in $dir"; exit 1 }
+          Start-Process -FilePath $unins.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Test-Path $dir) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir) {
+            Write-Host "the program folder is still there after the uninstall:"
+            Get-ChildItem -Recurse $dir | Select-Object -ExpandProperty FullName
+            exit 1
+          }
+          foreach ($f in $keep) {
+            if (-not (Test-Path $f)) { Write-Host "the silent uninstall removed user data: $f"; exit 1 }
+          }
+          Write-Host "uninstall: program folder removed, user data kept"
       - uses: actions/upload-artifact@v7
         with:
           name: package-windows
@@ -189,6 +262,8 @@ jobs:
     needs: tests
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
+    env:
+      OCR_DIR: ${{ github.workspace }}/ocr
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -205,6 +280,17 @@ jobs:
           mkdir -p build
           python -I packaging/make_icons.py build/icons
           python -I packaging/third_party.py build/THIRD_PARTY_LICENSES.txt
+      - name: OCR engine (cache)
+        id: ocr-cache
+        uses: actions/cache@v6
+        with:
+          path: ocr
+          key: ocr-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ocr/**') }}
+      - name: OCR engine (build)
+        if: steps.ocr-cache.outputs.cache-hit != 'true'
+        run: sh packaging/ocr/build_tesseract.sh "$OCR_DIR"
+      - name: OCR engine size
+        run: du -sh ocr
       - name: Program folder
         run: APP_VERSION="$VER" pyinstaller --noconfirm packaging/companion.spec
       - name: AppImage
@@ -217,6 +303,14 @@ jobs:
             "FNIRSI-Companion-$VER-linux-x86_64.AppImage" build/icons/fnirsi-companion.png "$PWD/appimagetool.AppImage"
       - name: The AppImage starts and ends
         run: APPIMAGE_EXTRACT_AND_RUN=1 python -I .github/scripts/smoke.py "$PWD/FNIRSI-Companion-$VER-linux-x86_64.AppImage"
+      - name: The OCR engine in the AppImage starts
+        run: |
+          set -euo pipefail
+          x="$RUNNER_TEMP/appimage-x"
+          rm -rf "$x" && mkdir -p "$x"
+          (cd "$x" && "$GITHUB_WORKSPACE/FNIRSI-Companion-$VER-linux-x86_64.AppImage" --appimage-extract > /dev/null)
+          python -I .github/scripts/smoke.py --ocr "$x/squashfs-root/usr/lib/fnirsi-companion"
+          QT_QPA_PLATFORM=offscreen "$x/squashfs-root/usr/lib/fnirsi-companion/fnirsi-companion" --ocr-selftest
       - name: Debian package, installed and started
         run: |
           set -euo pipefail
@@ -225,7 +319,10 @@ jobs:
           sudo apt-get install -y "./$deb"
           test -f /usr/lib/udev/rules.d/60-fnirsi.rules
           python -I .github/scripts/smoke.py /usr/bin/fnirsi-companion
+          python -I .github/scripts/smoke.py --ocr /usr/bin/fnirsi-companion
+          QT_QPA_PLATFORM=offscreen /usr/bin/fnirsi-companion --ocr-selftest
           sudo apt-get remove -y fnirsi-companion
+          test ! -e /opt/fnirsi-companion || { echo "/opt/fnirsi-companion left after the removal"; exit 1; }
       - uses: actions/upload-artifact@v7
         with:
           name: package-linux

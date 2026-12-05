@@ -1,13 +1,8 @@
-"""LC1020E "Gain calibration" page: the own calibration area of the new firmware (OWN_CAL_DESIGN.md
-"OCD" 3, 6.3), with four cards.
+"""LC1020E "Calibration area (advanced)" page: the own calibration area of the new firmware
+(OWN_CAL_DESIGN.md "OCD" 6.3), with three cards. The gain factors are made by the calibration wizard
+(ui/lc1020e/wizard.py, sidebar item "Calibrate"; WIZARD_DESIGN.md 3.5, decision D9).
 
 Own calibration area  OCAL_INFO of the area: the active record, its sections, the retake prompt.
-Gain calibration      the reference resistors (value and uncertainty typed from the DMM), "connect, then
-                      Start" per resistor (OCD 3.3 step 2, a progress bar over frequencies, levels and
-                      cells), the short and the open step (step 2a), the solve with its report (OCD 3.4:
-                      residuals per frequency and level, anchors, identifiability, steps, the cells and
-                      checks that blocked a frequency), Write GAIN with the typed OK (the .ocal backup of
-                      both slots first), and the prompt to retake short and open while OF_RETAKE is set.
 Constants             CLIP from lock sweeps over every gain code on an open, a short and 1 kohm, SETTLE
                       from settle traces; proposals the user edits, written with CLIP and SETTLE through
                       OCAL_WRITE while every other section of the active record is kept.
@@ -27,13 +22,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDoubleSpinBox, QProgressBar,
                                QPushButton, QTableWidget, QTableWidgetItem)
 
-from ...core import ocal_run, ocal_solve
+from ...core import ocal_constants
 from ...devices import lc1020e as lc
-from ..base import Page, mono_text, row
+from ..base import Page, row
 from ..common.data_pages import fmt_si
 from ..widgets import Card, StatRow, label, set_kind
 
-DEFAULT_RESISTORS = ((10.0, 0.1), (100.0, 0.1), (1e3, 0.1), (1e4, 0.1), (1e5, 0.1), (1e6, 0.1))
 TABLE_H = 220
 SETTLE_COLUMNS = ["%d Hz" % f for f in lc.OCAL_FREQ]
 CAPTURE_COLUMNS = ["Frequency", "DMM V rms", "A_V / c5 / |nu|", "kV"]
@@ -60,20 +54,15 @@ def _number(item: QTableWidgetItem | None, what: str) -> float:
 
 
 class OcalPage(Page):
-    title = "Gain calibration"
+    title = "Calibration area (advanced)"
     status_names = dict(lc.STATUS_NAME)
 
     def __init__(self, ctx, device):
         super().__init__(ctx, device)
-        self.windows: list = []                 # solver Window of every resistor
-        self.shortopen: list = []               # solver ShortOpenWindow
-        self.short_takes = 0
-        self.result: ocal_solve.SolveResult | None = None
         self.clip_obs: dict = {}                # (channel, code) -> (minimum, maximum)
         self.captures: dict = {}                # fi -> (a_v, c5, |nu|)
         self.info: lc.OcalInfo | None = None
         self._build_record_card()
-        self._build_gain_card()
         self._build_constants_card()
         self._build_monitor_card()
         self.body.addStretch(1)
@@ -99,7 +88,8 @@ class OcalPage(Page):
         card.add(label("Gain factors per range, gain code and frequency, constants read from the "
                        "meter and the level monitor live in a flash area of their own (two record "
                        "slots); with the area empty the meter reads as without them. Every write "
-                       "backs up both slots into a .ocal file first.", "hint", word_wrap=True))
+                       "backs up both slots into a .ocal file first. The gain factors are made "
+                       "with the Calibrate page.", "hint", word_wrap=True))
         self.body.addWidget(card)
 
     def refresh_info(self):
@@ -124,236 +114,15 @@ class OcalPage(Page):
             text += "; REJECTED: %s" % ", ".join(info.rejected_names())
         self.sections_label.setText(text)
         if info.flag(lc.OF_RETAKE):
-            self.retake_label.setText("The short and open were taken before this GAIN: run the open "
-                                      "and short calibration again (Calibration page).")
+            self.retake_label.setText("The short and open were taken before this GAIN: take them "
+                                      "again on the Calibrate page (it offers to finish the "
+                                      "interrupted calibration).")
         else:
             self.retake_label.setText("not needed")
 
     def on_event(self, ev) -> None:
         if isinstance(ev, lc.Event) and ev.cmd == lc.EV_OCAL_CHANGED and self.dev.has(lc.OCAL_INFO):
             self.refresh_info()
-
-    # ------------------------------------------------------------------------------------------
-    # gain card: resistors, runs, solve, write
-    # ------------------------------------------------------------------------------------------
-    def _build_gain_card(self) -> None:
-        card = Card("Gain calibration")
-        self.table = QTableWidget(0, 4)
-        self.table.setObjectName("resistors")
-        self.table.setHorizontalHeaderLabels(["Name", "Reference (ohm)", "Uncertainty (%)", "Windows"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setMaximumHeight(TABLE_H)
-        for value, unc in DEFAULT_RESISTORS:
-            self.add_resistor(None, value, unc)
-        self.add_button = set_kind(QPushButton("Add resistor"), "small")
-        self.add_button.clicked.connect(lambda: self.add_resistor())
-        self.remove_button = set_kind(QPushButton("Remove selected"), "small")
-        self.remove_button.clicked.connect(self.remove_resistor)
-        codes = (lc.OCAL_LOCK, lc.OCAL_RAW, lc.LCR_SET, lc.LCR_TABLES, lc.MEASURE)
-        self.start_button = self.control(set_kind(QPushButton("Connect it, then Start"), "primary"),
-                                         *codes)
-        self.start_button.setObjectName("ocal_start")
-        self.start_button.clicked.connect(lambda: self.start_run())
-        self.short_button = self.control(QPushButton("Short bar: take"), *codes)
-        self.short_button.clicked.connect(lambda: self.run_shortopen("short"))
-        self.open_button = self.control(QPushButton("Open terminals: take"), *codes)
-        self.open_button.clicked.connect(lambda: self.run_shortopen("open"))
-        self.clear_button = set_kind(QPushButton("Clear the data"), "small")
-        self.clear_button.clicked.connect(self.clear_data)
-        self.solve_button = set_kind(QPushButton("Solve"), "primary")
-        self.solve_button.clicked.connect(self.solve)
-        self.write_button = self.control(set_kind(QPushButton("Write GAIN…"), "danger"),
-                                         lc.OCAL_WRITE, lc.OCAL_READ, lc.OCAL_INFO)
-        self.write_button.clicked.connect(self.write_gain)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setObjectName("ocal_progress")
-        self.progress_text = label("", "hint", word_wrap=True)
-        self.report = mono_text()
-        self.report.setObjectName("ocal_report")
-        self.report.setMinimumHeight(180)
-        card.add(self.table)
-        card.add(row(self.add_button, self.remove_button))
-        card.add(row(self.start_button, self.short_button, self.open_button, self.clear_button))
-        card.add(self.progress)
-        card.add(self.progress_text)
-        card.add(row(self.solve_button, self.write_button))
-        card.add(self.report)
-        card.add(label("Type each resistor's DC reference (four-wire where you have it) and its "
-                       "uncertainty. Put the part in the terminals and press Start: per frequency "
-                       "and level the meter's autoranged cell and its neighbours are read through "
-                       "the lock (OCAL_LOCK, OCAL_RAW). Take the short bar twice (re-insert it) and "
-                       "the open once. Solve fits the factors; a frequency is written only when "
-                       "every cell the meter chose has all four bits and the checks pass.",
-                       "hint", word_wrap=True))
-        self.body.addWidget(card)
-
-    # -- the resistor list --------------------------------------------------------------------
-    def add_resistor(self, name: str | None = None, value: float = 1000.0, unc: float = 0.1):
-        r = self.table.rowCount()
-        self.table.insertRow(r)
-        self.table.setItem(r, 0, _item(name or "%g ohm" % value))
-        self.table.setItem(r, 1, _item("%g" % value))
-        self.table.setItem(r, 2, _item("%g" % unc))
-        self.table.setItem(r, 3, _item("0", editable=False))
-
-    def remove_resistor(self) -> None:
-        r = self.table.currentRow()
-        if r < 0:
-            return
-        self.table.removeRow(r)
-        self.windows = [w for w in self.windows if w.resistor != r]
-        for w in self.windows:
-            if w.resistor > r:
-                w.resistor -= 1
-        self.result = None
-        self._count_windows()
-        self.refresh_controls()
-
-    def resistors(self) -> list:
-        """The table as solver Resistor objects; ValueError for a cell that is not a positive
-        number."""
-        out = []
-        for r in range(self.table.rowCount()):
-            name = self.table.item(r, 0).text().strip() or "R%d" % (r + 1)
-            value = _number(self.table.item(r, 1), "%s reference" % name)
-            unc = _number(self.table.item(r, 2), "%s uncertainty" % name)
-            if value <= 0 or unc <= 0:
-                raise ValueError("%s: reference and uncertainty must be above 0" % name)
-            out.append(ocal_solve.Resistor(name, value, unc / 100.0))
-        return out
-
-    def _count_windows(self) -> None:
-        for r in range(self.table.rowCount()):
-            n = sum(1 for w in self.windows if w.resistor == r)
-            self.table.item(r, 3).setText(str(n))
-
-    def clear_data(self) -> None:
-        self.windows.clear()
-        self.shortopen.clear()
-        self.short_takes = 0
-        self.result = None
-        self.report.setPlainText("")
-        self._count_windows()
-        self.refresh_controls()
-        self.say("data cleared")
-
-    def _progress(self, frac: float, text: str) -> None:
-        self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
-        self.progress_text.setText(text)
-
-    # -- runs ---------------------------------------------------------------------------------
-    def start_run(self, row_index: int | None = None):
-        r = self.table.currentRow() if row_index is None else row_index
-        if r < 0 or r >= self.table.rowCount():
-            self.say("select a resistor in the list first", error=True)
-            return None
-        try:
-            self.resistors()
-        except ValueError as e:
-            self.say(str(e), error=True)
-            return None
-        dev = self.dev
-
-        def job(progress):
-            with dev.ocal_session(), dev._cancellable():
-                return ocal_run.collect_resistor(dev, r, progress)
-
-        def done(res):
-            windows, notes = res
-            self.windows = [w for w in self.windows if w.resistor != r] + windows
-            self._count_windows()
-            self.result = None
-            self.refresh_controls()
-            self.say("%d windows of resistor %d%s" % (len(windows), r + 1,
-                                                       "; " + "; ".join(notes) if notes else ""))
-
-        return self.run("gain calibration run", job, done, exclusive=True, progress=self._progress)
-
-    def run_shortopen(self, kind: str):
-        dev = self.dev
-        take = self.short_takes + 1 if kind == "short" else 1
-        cells = self._calibrated_cells()
-
-        def job(progress):
-            with dev.ocal_session(), dev._cancellable():
-                return ocal_run.collect_shortopen(dev, kind, take, cells, progress)
-
-        def done(res):
-            windows, notes = res
-            if kind == "short":
-                self.short_takes = take
-            else:
-                self.shortopen = [w for w in self.shortopen if w.kind != "open"]
-            self.shortopen += windows
-            self.result = None
-            self.refresh_controls()
-            self.say("%s: %d windows%s" % (kind, len(windows), "; " + "; ".join(notes) if notes else ""))
-
-        return self.run("%s step" % kind, job, done, exclusive=True, progress=self._progress)
-
-    def _calibrated_cells(self) -> set:
-        """Cells the last solve identified (all four bits at some frequency), the cells a short or
-        open is read at when the autoranged one is not among them (OCD 3.3 step 2a)."""
-        cells: set = set()
-        if self.result is None:
-            return cells
-        for fr in self.result.freqs.values():
-            g = fr.fitted
-            cells |= {(c5, c6, c8) for c8 in range(4) for c6 in range(8) for c5 in range(8)
-                      if g.cell_calibrated(c5, c6, c8)}
-        return cells
-
-    # -- solve and write ----------------------------------------------------------------------
-    def solve(self):
-        try:
-            resistors = self.resistors()
-        except ValueError as e:
-            self.say(str(e), error=True)
-            return None
-        if not self.windows:
-            self.say("no windows: run a resistor first", error=True)
-            return None
-        windows, shortopen = list(self.windows), list(self.shortopen)
-
-        def done(res):
-            self.result = res
-            self.report.setPlainText(res.report())
-            self.refresh_controls()
-            ok = res.written_frequencies()
-            self.say("solved: GAIN for %s Hz%s" % (", ".join(str(f) for f in ok) or "no frequency",
-                                                   "" if ok else " (every frequency blocked, see the report)"))
-
-        return self.run("solve", lambda p: ocal_solve.solve(windows, resistors, shortopen), done)
-
-    def extra_enabled(self, widget) -> bool:
-        if widget is getattr(self, "write_button", None):
-            return getattr(self, "result", None) is not None
-        return True
-
-    def write_gain(self):
-        if self.result is None:
-            return None
-        dev, section = self.dev, self.result.section()
-        freqs = ", ".join(str(f) for f in self.result.written_frequencies()) or "no frequency"
-        word = self.confirm("Write the gain factors",
-                            "OCAL_WRITE writes a new record into the meter's own calibration "
-                            "area with the GAIN section for %s Hz (other frequencies get masks 0; "
-                            "every other section of the active record is kept). Both area slots "
-                            "are read into a .ocal backup file first. The previous record stays as "
-                            "the rollback copy." % freqs)
-        if word is None:
-            return None
-        note = "gain cal %s" % self._today()
-
-        def done(res):
-            self.say("GAIN written: %s" % res.describe())
-            self.refresh_info()
-
-        return self.run("OCAL_WRITE GAIN", lambda p: dev.ocal_update_sections(
-            {lc.SEC_GAIN: section}, word, note), done, exclusive=True)
 
     def _today(self) -> str:
         return self.dev._now().strftime("%Y-%m-%d")
@@ -423,7 +192,17 @@ class OcalPage(Page):
         card.add(self.settle_table)
         card.add(row("Kind", self.kind_combo, "Frequency", self.trace_freq, self.trace_button))
         card.add(row(self.write_const_button))
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setObjectName("ocal_progress")
+        self.progress_text = label("", "hint", word_wrap=True)
+        card.add(self.progress)
+        card.add(self.progress_text)
         self.body.addWidget(card)
+
+    def _progress(self, frac: float, text: str) -> None:
+        self.progress.setValue(int(max(0.0, min(1.0, frac)) * 1000))
+        self.progress_text.setText(text)
 
     def sweep_clip(self):
         dev = self.dev
@@ -431,16 +210,16 @@ class OcalPage(Page):
 
         def job(progress):
             with dev.ocal_session(), dev._cancellable():
-                return ocal_run.sweep_clip(dev, progress)
+                return ocal_constants.sweep_clip(dev, progress)
 
         def done(obs):
-            ocal_run.merge_clip(self.clip_obs, obs)
+            ocal_constants.merge_clip(self.clip_obs, obs)
             self.say("%s swept: %d code observations in all" % (part, len(self.clip_obs)))
 
         return self.run("CLIP sweep (%s)" % part, job, done, exclusive=True, progress=self._progress)
 
     def propose_clip(self) -> list:
-        prop = ocal_solve.propose_clip(self.clip_obs, int(self.margin.value()))
+        prop = ocal_constants.propose_clip(self.clip_obs, int(self.margin.value()))
         for i, (lo, hi) in enumerate(prop):
             self.clip_table.item(i, 1).setText(str(lo))
             self.clip_table.item(i, 2).setText(str(hi))
@@ -462,7 +241,7 @@ class OcalPage(Page):
 
         def job(progress):
             with dev.ocal_session(), dev._cancellable():
-                return ocal_run.measure_trace(dev, kind, fi, progress)
+                return ocal_constants.measure_trace(dev, kind, fi, progress)
 
         def done(res):
             trace, ms = res
@@ -573,10 +352,10 @@ class OcalPage(Page):
 
         def job(_p):
             with dev.ocal_session():
-                by_fi, levels = ocal_run.meter_points(dev)
+                by_fi, levels = ocal_constants.meter_points(dev)
                 if fi not in by_fi:
                     raise lc.DeviceError("the meter's frequency list has no %d Hz" % lc.OCAL_FREQ[fi])
-                raw = ocal_run.settle_point(dev, by_fi[fi], levels[-1][1])
+                raw = ocal_constants.settle_point(dev, by_fi[fi], levels[-1][1])
                 _info, sections = dev.ocal_active_sections()
             nu = 1.0
             if lc.SEC_GAIN in sections:

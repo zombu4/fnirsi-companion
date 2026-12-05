@@ -10,7 +10,8 @@ pages hold the commands and their logic (ui.base.Page), a view only places them:
                row of meter keys (LcKeysPage / C2KeysPage) attached while a meter is connected
   Trend, Log   TrendPage, LogPage
   Update       DrivePage, while an update drive is shown
-  LC1020E      Compare (ComparePage); Meter settings (LcSettingsPage, CalibrationPage, OcalPage, BackupPage)
+  LC1020E      Compare (ComparePage); Calibrate (CalWizardPage); Meter settings (LcSettingsPage,
+               CalibrationPage, OcalPage "Calibration area (advanced)", BackupPage)
   2C53T        Oscilloscope (ScopePage); Generator; Files; Meter settings (C2SettingsPage)
   Meter        MeterPage;  Screen  ScreenshotPage
   Diagnostics  the model's diagnostics page, its Keys page and the EventsPage
@@ -83,6 +84,7 @@ from .jobs import JobRefused, JobRunner
 from .lc1020e import lcr as lc_lcr
 from .lc1020e.lcr import ComparePage, LcrPage
 from .lc1020e.ocal import OcalPage
+from .lc1020e.wizard import CalWizardPage
 from .lc1020e.storage import BackupPage, CalibrationPage, LcSettingsPage
 from .lc1020e.tools import LcDiagnosticsPage, LcKeysPage
 from .widgets import Chip, ElidedLabel, Logo, NavButton, NavList, set_kind
@@ -97,10 +99,11 @@ VIEW_INFO = {
     "update": ("Update", "drive"), "compare": ("Compare", "compare"),
     "scope": ("Oscilloscope", "scope"), "generator": ("Generator", "generator"),
     "files": ("Files", "files"), "msettings": ("Meter settings", "sliders"),
+    "calibrate": ("Calibrate", "calibrate"),
     "meter": ("Meter", "meter"), "screen": ("Screen", "screen"),
     "diagnostics": ("Diagnostics", "wrench"), "settings": ("Settings", "gear"),
 }
-MODEL_VIEWS = {"LC1020E": ["compare", "msettings", "meter", "screen"],
+MODEL_VIEWS = {"LC1020E": ["compare", "calibrate", "msettings", "meter", "screen"],
                "2C53T": ["scope", "generator", "files", "msettings", "meter", "screen"]}
 LOGO_LINES = {"LC1020E": ("LC", "1020E"), "2C53T": ("2C", "53T")}
 FILL_VIEWS = ("trend", "scope", "screen")     # views whose page takes the window's height
@@ -985,11 +988,11 @@ class MainWindow(QMainWindow):
         if dev.model == "LC1020E":
             lcr, cmp, sett = LcrPage(ctx, dev), ComparePage(ctx, dev), LcSettingsPage(ctx, dev)
             cal, bak, keys = CalibrationPage(ctx, dev), BackupPage(ctx, dev), LcKeysPage(ctx, dev)
-            gain = OcalPage(ctx, dev)
+            gain, wizard = OcalPage(ctx, dev), CalWizardPage(ctx, dev)
             shot, diag = ScreenshotPage(ctx, dev, lc.SCREENSHOT), LcDiagnosticsPage(ctx, dev)
-            pages = [lcr, cmp, sett, cal, gain, bak, keys, meter, shot, diag]
-            conn.views = {"compare": [cmp], "msettings": [sett, cal, gain, bak], "meter": [meter],
-                          "screen": [shot]}
+            pages = [lcr, cmp, wizard, sett, cal, gain, bak, keys, meter, shot, diag]
+            conn.views = {"compare": [cmp], "calibrate": [wizard], "msettings": [sett, cal, gain, bak],
+                          "meter": [meter], "screen": [shot]}
             conn.live = LiveModel(lc_lcr.LCD_WORDS, lcr.lcd_flags, True, lcr, keys.live_keys)
         else:
             mm, scope, gen = MultimeterPage(ctx, dev), ScopePage(ctx, dev), GeneratorPage(ctx, dev)

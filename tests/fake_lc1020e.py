@@ -26,6 +26,7 @@ from fnirsi_companion.link.frames import Frame
 
 StatusError = base.StatusError
 PortLost = base.PortLost
+AnswerTimeout = base.AnswerTimeout
 
 INVENTED_UID = bytes.fromhex("A1B2C3D4E5F60718293A4B5C")
 OTHER_UID = bytes.fromhex("0F1E2D3C4B5A69788796A5B4")
@@ -33,6 +34,15 @@ ALL_CAPS = 0x000FFFFF                       # SL 14: bits 0..19 (old firmware; t
 DIRECT_CAPS = 0x002FFFFF                    # SL 14: bits 0..19 and 21 (new firmware, direct set)
 NEW_CAPS = 0x01EFFFFF                       # bits 0..19, 21 .. 24 (60 Hz, tolerance modes, markers)
 OCAL_CAPS = NEW_CAPS | 1 << lc.CAP_OCAL     # + bit 26: the own calibration area (OCD 4.3)
+WIZARD_CAPS = OCAL_CAPS | 1 << lc.CAP_CAL_SWEEP | 1 << lc.CAP_OLEVEL    # + 25 own sweep, 28 OCAL_LEVEL
+WIZARD_FREQ = [(100, "100Hz"), (120, "120Hz"), (1000, "1kHz"), (10000, "10kHz"), (100000, "100kHz"),
+               (60, "60Hz")]                # the firmware's order (LCR_SET index = fi of the GAIN section)
+WIZARD_LEVELS = [(0.1, "0.1V"), (0.3, "0.3V"), (0.6, "0.6V")]
+WIZARD_BIAS = [(0.0, "0V"), (1.0, "1V")]
+WIZARD_AMP = 1000.0                         # A_V / A_I of the autoranged cell (counts) in the wizard model
+WIZARD_AUTO_CODES = {0: (2, 2), 1: (3, 2), 2: (1, 3), 3: (2, 3)}    # c8 -> (c5, c6): invented spread
+LEAD_ZS = 0.05 + 0.01j                      # the invented leads: series impedance seen in the short
+OPEN_Z = 1e12 + 0j                          # the open terminals
 # IEC 60062 letters: (lower, upper) in % and, for a C nominal below 10 pF, B C D in pF
 LETTER_LIMITS = {"B": (-0.1, 0.1), "C": (-0.25, 0.25), "D": (-0.5, 0.5), "F": (-1.0, 1.0),
                  "G": (-2.0, 2.0), "J": (-5.0, 5.0), "K": (-10.0, 10.0), "M": (-20.0, 20.0),
@@ -281,7 +291,45 @@ class FakeMeter:
         self.free_slot, self.newest = 1, (0xFF, 0, 0)
         self.slot_files = {}
         self.written_blocks = []
+        # the wizard model (WIZARD_DESIGN 8.1): off by default, so the older tests see the old answers
+        self.wizard = False                   # set by wizard_model()
+        self.frequency_order = False          # LCR_TABLES list 2 in the firmware's order
+        self.three_levels = False             # LCR_TABLES list 3 with 0.1, 0.3, 0.6 V
+        self.bias, self.range, self.speed = 0.0, 0, 1
+        self.busy_sets = 0                    # LCR_SET answers with status 4 still to give
+        self.busy_setting = None              # an LCR_SET setting that always answers status 4
+        self.result = 7                       # MEASURE result number (wizard model: + 1 per record)
+        self.cal_touches_factory = False      # CALIBRATE changes a copy A byte below 0x5A4
+        self.cal_status = 2                   # CALIBRATE: 2 finish, 3 fail
+        self.corrupt_readback = False         # OCAL_READ answers one body byte changed after a commit
+        self.write_fault = None               # OCAL_WRITE fault (WIZARD_DESIGN 8.1 item 10), see _c_32
+        self.ref_i = 0                        # OCAL_RAW byte 22 bit 1 in the wizard model
+        self.ocal_level_v = 0.0               # OCAL_LEVEL amplitude (RAM only)
         self._ocal_init()
+
+    def wizard_model(self, ref_i: int = 0) -> "FakeMeter":
+        """The meter as the calibration wizard needs it (WIZARD_DESIGN 8.1 items 1 to 9): the firmware's
+        frequency order, three levels, a bias list, LCR_SET of bias, range and speed kept, MEASURE from
+        the part in the terminals, OCAL_RAW class 1 (ref_i in bit 1) with amplitudes that follow the
+        codes, autoranging of c5 / c6 / c8. The capability word stays the one the meter was made with
+        (WIZARD_CAPS for a firmware the wizard accepts), so a test can leave bits out."""
+        self.wizard = self.frequency_order = self.three_levels = True
+        self.ref_i = ref_i
+        return self
+
+    def connect(self, kind: str, value: float | None = None) -> None:
+        """The part in the terminals (WIZARD_DESIGN 8.1 item 7, the test's on_prompt): a resistor of
+        `value` ohm behind the leads (LEAD_ZS in series, the open terminals in parallel), the short
+        (LEAD_ZS) or the open terminals (OPEN_Z). The impedance does not depend on the frequency."""
+        if kind == "resistor":
+            z = LEAD_ZS + 1.0 / (1.0 / value + 1.0 / OPEN_Z)
+        elif kind == "short":
+            z = LEAD_ZS
+        elif kind == "open":
+            z = OPEN_Z
+        else:
+            raise ValueError("kind resistor, short or open")
+        self.dut_fn = lambda hz, z=z: z
 
     # -- helpers ------------------------------------------------------------------------------
     def info(self) -> bytes:
@@ -306,6 +354,8 @@ class FakeMeter:
         if bit is not None and not self.caps >> bit & 1:
             return 1, b""
         if 0x30 <= cmd <= 0x37 and not self.caps >> lc.CAP_OCAL & 1:
+            return 1, b""
+        if cmd == lc.OCAL_LEVEL and not self.caps >> lc.CAP_OLEVEL & 1:
             return 1, b""
         h = getattr(self, "_c_%02x" % cmd, None)
         if h is None:
@@ -334,21 +384,31 @@ class FakeMeter:
     def _c_06(self, p):
         return 0, bytes([self.factory])
 
+    def _state(self) -> bytes:
+        """STATE; in the wizard model with the frequency, level, bias, range and speed LCR_SET keeps."""
+        if not self.wizard:
+            return build_state(screen=self.screen)
+        return build_state(screen=self.screen, frequency=self.freq, level=self.level, bias=self.bias,
+                           rng=self.range, speed=self.speed)
+
     def _c_10(self, p):
-        return 0, build_state(screen=self.screen)
+        return 0, self._state()
 
     def _c_11(self, p):
         return 0, b""
 
     def _c_12(self, p):
         self.screen = p[0]
-        return 0, build_state(screen=self.screen)
+        return 0, self._state()
 
     def _c_13(self, p):
         return 0, build_state()
 
     def _frequencies(self):
-        """Frequency list: 2 entries; with bit 22 six entries, index 5 = 60 Hz."""
+        """Frequency list: 2 entries; with bit 22 six entries, index 5 = 60 Hz; with frequency_order
+        the firmware's order 100, 120, 1000, 10000, 100000, 60 (WIZARD_FREQ)."""
+        if self.frequency_order:
+            return list(WIZARD_FREQ)
         fq = [(100, "100Hz"), (1000, "1kHz")]
         if self.caps >> lc.CAP_FREQ_60HZ & 1:
             fq += [(10000, "10kHz"), (100000, "100kHz"), (120, "120Hz"), (60, "60Hz")]
@@ -361,13 +421,20 @@ class FakeMeter:
             1: build_lcr_list(1, 0, "Secondary", "", [(i, n) for i, n in enumerate(
                 ["R", "X", "D", "Q", "theta"])]),
             2: build_lcr_list(2, 1, "FREQ", "Hz", self._frequencies()),
-            3: build_lcr_list(3, 2, "AMP", "V", [(0.1, "0.1V"), (0.6, "0.6V")]),
+            3: build_lcr_list(3, 2, "AMP", "V", self._levels()),
         }
+        if self.wizard:
+            tables[4] = build_lcr_list(4, 2, "BIAS", "V", WIZARD_BIAS)
         return (0, tables[p[0]]) if p[0] in tables else (2, b"")
+
+    def _levels(self):
+        return list(WIZARD_LEVELS) if self.three_levels else [(0.1, "0.1V"), (0.6, "0.6V")]
 
     def _measure(self):
         """MEASURE: 66 bytes with bit 26 (markers byte, OCAL flags byte), 65 with bit 24, else 64;
-        marker bit 1 = secondary unspecified."""
+        marker bit 1 = secondary unspecified. The wizard model answers _wizard_measure."""
+        if self.wizard:
+            return self._wizard_measure()
         if self.caps >> lc.CAP_OCAL & 1 and not self.old_records:
             return build_measure(markers=self.measure_markers, ocal=self.ocal_flags)
         if self.caps >> lc.CAP_MEASURE_MARKER & 1 and not self.old_records:
@@ -376,14 +443,29 @@ class FakeMeter:
 
     def _c_21(self, p):
         """LCR_SET: frequency (setting 2) and level (3) are kept for OCAL_RAW; an armed trace
-        records the change; the range (5) is refused while a lock is set (OCD 2.2)."""
+        records the change; the range (5) is refused while a lock is set (OCD 2.2). The wizard
+        model keeps bias (4), range (5) and speed (6) too (STATE, MEASURE), refuses an index
+        outside the list of settings 2 .. 6 (status 2), and answers status 4 (a key held) while busy_sets > 0 or,
+        with busy_setting, for that setting."""
         if len(p) >= 2:
+            if self.wizard and (self.busy_sets > 0 or p[0] == self.busy_setting):
+                if self.busy_sets > 0:
+                    self.busy_sets -= 1
+                return 4, b""
             if p[0] == 5 and self.lock is not None:
                 return 3, b""
             if p[0] == 2 and p[1] < len(self._frequencies()):
                 self.freq = self._frequencies()[p[1]][0]
-            elif p[0] == 3 and p[1] < 2:
-                self.level = (0.1, 0.6)[p[1]]
+            elif p[0] == 3 and p[1] < len(self._levels()):
+                self.level = self._levels()[p[1]][0]
+            elif self.wizard and p[0] == 4 and p[1] < len(WIZARD_BIAS):
+                self.bias = WIZARD_BIAS[p[1]][0]
+            elif self.wizard and p[0] == 5 and p[1] <= 4:
+                self.range = p[1]
+            elif self.wizard and p[0] == 6 and p[1] <= 2:
+                self.speed = p[1]
+            elif self.wizard and 2 <= p[0] <= 6:
+                return 2, b""                 # an index outside the list of settings 2 .. 6
             self._on_change({2: 1, 3: 2, 4: 3, 6: 4}.get(p[0], 0))
         return 0, self._measure()
 
@@ -461,7 +543,18 @@ class FakeMeter:
             return 2, b""
         if self.saves_held:
             return 3, struct.pack("<BBI", 3, t, 1)
-        return 0, struct.pack("<BBI", 2, t, 0 | 0x44 << 8 | 1 << 16)
+        if not self.wizard:
+            return 0, struct.pack("<BBI", 2, t, 0 | 0x44 << 8 | 1 << 16)
+        # the wizard model: the own sweep (8-byte answer, bit 25); a finished short / open changes the
+        # user table's short / open entries, so their CRC no longer matches the record's (OF_RETAKE clear)
+        if self.cal_status != 2:
+            return 0, struct.pack("<BBIBB", self.cal_status, t, 0, 4, 1)
+        self.shopen_crc = (self.shopen_crc * 69069 + 1 + t) & 0xFFFFFFFF
+        if self.cal_touches_factory:
+            a = bytearray(self.copies[0])
+            a[0x100] ^= 0xFF
+            self.copies[0] = bytes(a)
+        return 0, struct.pack("<BBIBB", 2, t, 0 | 0x44 << 8 | 1 << 16, 0xFF, 0)
 
     def _c_50(self, p):
         if not p:
@@ -803,7 +896,11 @@ class FakeMeter:
         slot, off, n = struct.unpack("<BHH", p)
         if slot > 1 or not 1 <= n <= 256 or off + n > 0x2000:
             return 2, b""
-        return 0, bytes(self.slots[slot][off:off + n])
+        d = bytearray(self.slots[slot][off:off + n])
+        if self.corrupt_readback and any(op[0] == "program" and op[1] == slot for op in self.ocal_ops) \
+                and off <= 0x50 < off + n:
+            d[0x50 - off] ^= 0x01             # one body byte (offset 0x10 of the body) read changed
+        return 0, bytes(d)
 
     def _ocal_busy(self):
         if self.off_mode:
@@ -830,6 +927,10 @@ class FakeMeter:
             return 2, b""
         if len(x["data"]) + len(chunk) < total:
             x["data"] += chunk
+            if self.write_fault == "offset":            # answers an offset one byte past the data
+                return 0, struct.pack("<H", len(x["data"]) + 1)
+            if self.write_fault == "timeout-mid":       # no answer; the transfer stays open
+                return None, b""
             return 0, struct.pack("<H", len(x["data"]))
         busy = self._ocal_busy()
         if busy:
@@ -841,7 +942,12 @@ class FakeMeter:
         bad = self._ocal_validate(body)
         if bad is not None:
             return 2, struct.pack("<BH", *bad)
-        return self._ocal_commit(body)
+        if self.write_fault == "timeout-uncommitted":   # no answer, nothing committed
+            return None, b""
+        status, data = self._ocal_commit(body)
+        if self.write_fault == "timeout-committed":     # committed, the answer lost
+            return None, b""
+        return status, data
 
     def _ocal_validate(self, body: bytes):
         """OCD 2.4: None, or (section id, entry index) of the first failure."""
@@ -954,11 +1060,77 @@ class FakeMeter:
         return lc.OCAL_FREQ.index(self.freq) if self.freq in lc.OCAL_FREQ else None
 
     def _autorange(self):
+        """(c5, c6, c8): c8 by the decade of |Z|; c5 = c6 = 2, or in the wizard model c5 / c6 from
+        WIZARD_AUTO_CODES of that c8 (an invented spread, so different parts reach different codes)."""
         z = abs(self.dut_fn(self.freq))
         c8 = 0 if z < 300 else 1 if z < 3000 else 2 if z < 30000 else 3
+        if self.wizard:
+            c5, c6 = WIZARD_AUTO_CODES[c8]
+            return c5, c6, c8
         return 2, 2, c8
 
+    def _cell(self):
+        return self.lock if self.lock is not None else self._autorange()
+
+    def _active_gain(self, fi):
+        """The GainFreq of fi in the active record, or None."""
+        st = self._ocal_load()
+        if fi is None or 1 not in st["sections"]:
+            return None
+        return lc.unpack_gain_freq(st["sections"][1][fi * 332:(fi + 1) * 332])
+
+    def _wizard_measure(self):
+        """MEASURE of the wizard model: |Z| and theta of dut / factor of the cell in use, times zeta * nu
+        of the active GAIN when it covers that cell (byte 65 bit 0); bit 2 while locked, bit 3 while the
+        meter asks for short and open; a new result number per record."""
+        self.result += 1
+        fi = self._fi()
+        c5, c6, c8 = self._cell()
+        f = self.factor_fn(fi, c5, c6, c8) if fi is not None else 1 + 0j
+        z = self.dut_fn(self.freq) / f
+        flags = 0
+        g = self._active_gain(fi)
+        if g is not None and g.cell_calibrated(c5, c6, c8):
+            z = z * g.zeta[8 * c8 + c6] * g.nu[c5]
+            flags |= lc.OCAL_FLAG_GAIN
+        if self.lock is not None:
+            flags |= lc.OCAL_FLAG_LOCK
+        if self._ocal_load()["flags"] >> lc.OF_RETAKE & 1:
+            flags |= lc.OCAL_FLAG_RETAKE
+        mag = abs(z)
+        theta = math.degrees(math.atan2(z.imag, z.real))
+        return build_measure(result=self.result, z=mag, theta=theta, frequency=self.freq, level=self.level,
+                             bias=self.bias, rng=self.range, speed=self.speed, markers=self.measure_markers,
+                             ocal=flags)
+
+    def _wizard_raw(self):
+        """OCAL_RAW of the wizard model: class 1 with ref_i in bit 1; A_V x 2 per c5 code and A_I x 2 per
+        c6 code and x 10 per c8 code away from the autoranged cell (REF-RUN predict); flags bit 0 when an
+        amplitude saturates (above 2047.5 counts) or the cell is in saturated_cells; weak cells 100
+        counts. tamp: the OCAL_LEVEL amplitude."""
+        self.window += self.window_step
+        locked = self.lock is not None
+        c5, c6, c8 = self._cell()
+        a5, a6, a8 = self._autorange()
+        fi = self._fi()
+        f = self.factor_fn(fi, c5, c6, c8) if fi is not None else 1 + 0j
+        z = self.dut_fn(self.freq) / f
+        cell = (c5, c6, c8)
+        if cell in self.weak_cells:
+            av = ai = 100.0
+        else:
+            av = WIZARD_AMP * 2.0 ** (c5 - a5)
+            ai = WIZARD_AMP * 2.0 ** (c6 - a6) * 10.0 ** (c8 - a8)
+        flags = 1 if cell in self.saturated_cells or av > 2047.5 or ai > 2047.5 else 0
+        mm = (4095, 0, 2048, 4095, 0, 2048) if flags else (3000, 1000, 2000, 2900, 1100, 2000)
+        cls = lc.RAW_CLASS | (lc.RAW_REF_I if self.ref_i else 0)
+        return struct.pack("<IBBBBIffHBBffffffHHHHHHf", self.window, c5, c6, c8, 1 if locked else 0, self.freq,
+                           self.level, self.bias, 30, cls, flags, z.real, z.imag, av, ai, 1.0, 1.0, *mm,
+                           self.ocal_level_v)
+
     def _raw(self):
+        if self.wizard:
+            return self._wizard_raw()
         self.window += self.window_step
         locked = self.lock is not None
         c5, c6, c8 = self.lock if locked else self._autorange()
@@ -1026,6 +1198,16 @@ class FakeMeter:
         m = self.monitor_values
         return 0, build_monitor(m["v"], m["i"], m["a_v"], m["a_i"], m["flags"], 2048, 2047, self.window)
 
+    def _c_38(self, p):
+        """OCAL_LEVEL (capability 28): the DAC test amplitude in volts, RAM only; 0 ends it."""
+        if len(p) != 4:
+            return 2, b""
+        (v,) = struct.unpack("<f", p)
+        if not math.isfinite(v) or v < 0:
+            return 2, b""
+        self.ocal_level_v = v
+        return 0, b""
+
     # -- streams --------------------------------------------------------------------------------
     def apply_uf2(self, data: bytes, result: int) -> None:
         """The slot bootloader's work after the file was copied: `result` is what INFO reports
@@ -1060,6 +1242,9 @@ class FakeLink(QObject):
         self.requests.append((cmd, bytes(payload), timeout))
         status, data = self.meter.handle(cmd, payload)
         pending, self.meter.pending = self.meter.pending, []
+        if status is None:                    # the meter gave no answer (a write fault of the tests)
+            self.meter.events = []            # an event of the lost answer is not seen either
+            raise AnswerTimeout("no answer to 0x%02X" % cmd)
         if status:
             raise StatusError(cmd, status, data)
         for c, p in pending:
@@ -1127,6 +1312,8 @@ class FakeSerial:
             if f.ftype != fr.REQUEST:
                 continue
             status, ans = self.meter.handle(f.cmd, f.payload)
+            if status is None:                # no answer (a write fault of the tests)
+                continue
             self._rx += fr.encode(f.seq, fr.ANSWER, f.cmd, bytes([status]) + ans)
             pending, self.meter.pending = self.meter.pending, []
             for c, p in pending:

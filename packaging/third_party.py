@@ -11,6 +11,10 @@ Exceptions, kept in packaging/licenses/ because the installed distributions carr
   * pyserial: the wheel ships no licence file; the BSD-3-Clause text of the pyserial 3.5 source tree is used.
 A package that ships no licence file and has no entry above stops the build with its name, so nothing is shipped
 without its notice.
+
+Native components: the OCR engine every package carries (packaging/ocr/build_tesseract.sh / .ps1) and what is built
+into it, each with the licence file of its pinned source kept in packaging/licenses/ (NATIVE below).  A missing file
+stops the build as well.
 """
 import importlib.metadata as md
 import os
@@ -20,6 +24,17 @@ import sys
 ROOTS = ['PySide6-Essentials', 'shiboken6', 'pyqtgraph', 'numpy', 'pyserial', 'certifi']
 HERE = os.path.dirname(os.path.abspath(__file__))
 LICENCES = os.path.join(HERE, 'licenses')
+
+# (heading, licence file in packaging/licenses): the pins of packaging/ocr/build_tesseract.sh and .ps1.  The tessdata_fast
+# repository's LICENSE at the pinned commit is the same Apache 2.0 text as Tesseract's (compared byte for byte).
+NATIVE = [
+    ('Tesseract OCR 5.5.4 (Apache-2.0), the OCR engine program in the folder "ocr"', 'tesseract-LICENSE.txt'),
+    ('tessdata_fast eng.traineddata, commit 87416418657359cb625c412a48b6e1d6d41c29bd (Apache-2.0): the same licence text '
+     'as Tesseract above', None),
+    ('Leptonica 1.87.0 (BSD-2-Clause), built into the OCR engine', 'leptonica-LICENSE.txt'),
+    ('libpng 1.6.59 (PNG Reference Library License version 2), built into the OCR engine', 'libpng-LICENSE.txt'),
+    ('zlib 1.3.2 (Zlib), built into the OCR engine', 'zlib-LICENSE.txt'),
+]
 
 
 def norm(name):
@@ -154,9 +169,13 @@ def main(argv):
                   '=' * 78, text]
     if missing:
         raise SystemExit('third_party: no licence file in the metadata of: %s' % ', '.join(missing))
+    for heading, name in NATIVE:
+        if name is not None and not os.path.isfile(os.path.join(LICENCES, name)):
+            raise SystemExit('third_party: packaging/licenses/%s is missing' % name)
+        parts += ['', '=' * 78, heading, '=' * 78] + ([read(os.path.join(LICENCES, name))] if name else [])
     with open(out, 'w', encoding='utf-8') as f:
         f.write('\n'.join(parts) + '\n')
-    print('third_party: %d packages + Python -> %s' % (len(seen), out))
+    print('third_party: %d packages + Python + %d native components -> %s' % (len(seen), len(NATIVE), out))
     return 0
 
 

@@ -7,6 +7,8 @@ settings.json.part and rename it, so a crash cannot leave half a file.
 
     recordings_folder     None (default: <documents>/Recordings) or a folder path
     backups_folder        None (default: <documents>/Backups) or a folder path
+    calibrations_folder   None (default: <documents>/Calibrations) or a folder path: the calibration wizard's session
+                          folders (WIZARD_DESIGN 3.4)
     csv_separator         ',' (decimal point) or ';' (decimal comma, for spreadsheets of countries that write one)
     switch_to_new_meter   True: a meter plugged in while another is active becomes the active one (never while a job runs;
                           that is the caller's check)
@@ -32,6 +34,7 @@ DAY = 86400.0
 DEFAULTS = {
     'recordings_folder': None,
     'backups_folder': None,
+    'calibrations_folder': None,
     'csv_separator': ',',
     'switch_to_new_meter': True,
     'update_check': 'connect',
@@ -61,6 +64,7 @@ def _installed(v):
 CHECKS = {
     'recordings_folder': _folder,
     'backups_folder': _folder,
+    'calibrations_folder': _folder,
     'csv_separator': lambda v: v in CSV_SEPARATORS,
     'switch_to_new_meter': _bool,
     'update_check': lambda v: v in UPDATE_CHECKS,
@@ -143,6 +147,28 @@ class Settings:
         with open(self.path + '.part', 'w', encoding='utf-8') as f:
             json.dump(self._raw, f, indent=1)
         os.replace(self.path + '.part', self.path)
+        self.write_data_folders()
+
+    def data_folders(self):
+        """[(kind, folder)] of every folder the program writes to: config (this file's folder), cache, backups,
+        recordings, calibrations, references."""
+        return [('config', os.path.dirname(os.path.abspath(self.path))), ('cache', paths.cache_dir()),
+                ('backups', self.backups_folder()), ('recordings', self.recordings_folder()),
+                ('calibrations', self.calibrations_folder()), ('references', self.references_folder())]
+
+    def write_data_folders(self):
+        """data_folders.txt next to settings.json, one line "<kind><TAB><folder>" per data_folders() entry: the
+        Windows uninstaller reads it to find the user's data (packaging/windows/fnirsi_companion.iss, LoadFolders).
+        A failure to write is returned as text, never raised (the settings themselves are already saved)."""
+        target = os.path.join(os.path.dirname(os.path.abspath(self.path)), 'data_folders.txt')
+        try:
+            with open(target + '.part', 'w', encoding='utf-8', newline='\r\n' if os.name == 'nt' else '\n') as f:
+                for kind, folder in self.data_folders():
+                    f.write('%s\t%s\n' % (kind, folder))
+            os.replace(target + '.part', target)
+        except OSError as e:
+            return 'data_folders.txt not written (%s)' % e
+        return None
 
     # ---------------------------------------------------------------- resolved values
     def recordings_folder(self):
@@ -150,6 +176,13 @@ class Settings:
 
     def backups_folder(self):
         return self.get('backups_folder') or os.path.join(paths.documents_dir(), 'Backups')
+
+    def calibrations_folder(self):
+        return self.get('calibrations_folder') or os.path.join(paths.documents_dir(), 'Calibrations')
+
+    def references_folder(self):
+        """The saved reference profiles of the calibration wizard (WIZARD_DESIGN 6.2); not a setting."""
+        return os.path.join(paths.documents_dir(), 'References')
 
     def csv_format(self):
         """(field separator, decimal mark) for the recordings."""

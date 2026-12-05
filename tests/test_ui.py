@@ -26,7 +26,6 @@ _app = QApplication.instance() or QApplication([])
 
 import fake_2c53t as f2                                          # noqa: E402
 import fake_lc1020e as fl                                        # noqa: E402
-import test_ocal_solve as ts                                     # noqa: E402
 import test_releases                                             # noqa: E402
 from fnirsi_companion import __main__ as main_mod                # noqa: E402
 from fnirsi_companion.core import settings as settings_mod       # noqa: E402
@@ -97,6 +96,7 @@ class Bench(unittest.TestCase):
         self.settings = settings_mod.Settings(os.path.join(d, "cfg", "settings.json"))
         self.settings.set("backups_folder", os.path.join(d, "backups"))
         self.settings.set("recordings_folder", os.path.join(d, "rec"))
+        self.settings.set("calibrations_folder", os.path.join(d, "cal"))
         self.settings.set("update_check", "never")
         self.lc_meter = fl.FakeMeter()
         self.c2_meter = f2.FakeMeter()
@@ -167,12 +167,13 @@ class DetectAndSwitch(Bench):
                                                  "Settings"])            # no meter yet
         self.plug(LC_PORT)
         self.assertTrue(self.connected("LC1020E"))
-        self.assertEqual(self.win.nav_titles(), ["Live", "Trend", "Log", "Compare",
+        self.assertEqual(self.win.nav_titles(), ["Live", "Trend", "Log", "Compare", "Calibrate",
                                                  "Meter settings", "Meter", "Screen",
                                                  "Diagnostics", "Settings"])
         self.assertEqual([p.title for p in self.win.active.pages],
-                         ["LCR", "Compare", "Settings", "Calibration", "Gain calibration", "Backup",
-                          "Keys", "Meter", "Screenshot", "Diagnostics"])
+                         ["LCR", "Compare", "Calibrate", "Settings", "Calibration",
+                          "Calibration area (advanced)", "Backup", "Keys", "Meter", "Screenshot",
+                          "Diagnostics"])
         self.assertIn(lc.MEASURE_STREAM, self.lc_meter.cmds())
         self.assertEqual(self.lc_meter.measure_stream, 0)
         self.plug(LC_PORT, C2_PORT)
@@ -593,8 +594,9 @@ class Lc1020eNewFirmwarePages(Bench):
 
 # ----------------------------------------------------------------------------------------------
 class Lc1020eOcalPages(Bench):
-    """The own calibration area (OWN_CAL_DESIGN.md 6.3): the Gain calibration page, the LCR page's
-    Vac / Iac and gain cal rows and the Backup page's area card, on a meter with capability bit 26."""
+    """The own calibration area (OWN_CAL_DESIGN.md 6.3): the "Calibration area (advanced)" page (record,
+    constants, monitor), the LCR page's Vac / Iac and gain cal rows and the Backup page's area card, on a
+    meter with capability bit 26. The gain calibration is the Calibrate page's (Lc1020eWizard)."""
 
     def setUp(self):
         super().setUp()
@@ -603,7 +605,7 @@ class Lc1020eOcalPages(Bench):
         self.plug(LC_PORT)
         self.assertTrue(self.connected("LC1020E"))
         self.dev = self.win.active.device
-        self.gp = self.page("Gain calibration")
+        self.gp = self.page("Calibration area (advanced)")
         self.assertTrue(wait(lambda: self.gp.info is not None))
 
     def sections(self, slot=0):
@@ -613,99 +615,16 @@ class Lc1020eOcalPages(Bench):
 
     def test_the_page_is_registered_and_shows_the_empty_area(self):
         titles = [p.title for p in self.win.active.pages]
-        self.assertEqual(titles[3:6], ["Calibration", "Gain calibration", "Backup"])
-        self.assertEqual(self.win.nav_titles(), ["Live", "Trend", "Log", "Compare", "Meter settings",
-                                                 "Meter", "Screen", "Diagnostics", "Settings"])
+        self.assertEqual(titles[4:7], ["Calibration", "Calibration area (advanced)", "Backup"])
+        self.assertEqual(self.win.nav_titles(), ["Live", "Trend", "Log", "Compare", "Calibrate",
+                                                 "Meter settings", "Meter", "Screen", "Diagnostics",
+                                                 "Settings"])
         gp = self.gp
         self.assertEqual((gp.info_label.text(), gp.sections_label.text(), gp.retake_label.text()),
                          ("none", "none", "not needed"))
-        self.assertEqual(gp.table.rowCount(), 6)
-        self.assertFalse(gp.write_button.isEnabled())              # nothing solved yet
-        self.assertTrue(gp.start_button.isEnabled())
-
-    def test_resistor_list(self):
-        gp = self.gp
-        res = gp.resistors()
-        self.assertEqual([r.value for r in res], [10.0, 100.0, 1e3, 1e4, 1e5, 1e6])
-        for r in res:
-            self.assertAlmostEqual(r.rel_unc, 0.001, places=12)           # 0.1 % typed
-        self.assertEqual(gp.table.item(0, 0).text(), "10 ohm")
-        gp.add_resistor("47 ohm", 47.0, 0.5)
-        self.assertEqual(gp.table.rowCount(), 7)
-        self.assertAlmostEqual(gp.resistors()[6].rel_unc, 0.005, places=12)
-        gp.table.setCurrentCell(6, 0)
-        gp.remove_resistor()
-        self.assertEqual(gp.table.rowCount(), 6)
-        gp.table.item(1, 1).setText("abc")
-        with self.assertRaises(ValueError):
-            gp.resistors()
-        self.assertIsNone(gp.start_run(1))
-        self.assertIn("not a number", gp.status.text())
-        gp.table.item(1, 1).setText("-5")
-        with self.assertRaises(ValueError):
-            gp.resistors()
-        self.assertIsNone(gp.start_run(99))
-        self.assertIsNone(gp.solve())
-        self.assertNotIn(lc.OCAL_LOCK, self.lc_meter.cmds())
-
-    def test_run_one_resistor_then_the_short(self):
-        gp = self.gp
-        self.lc_meter.dut_fn = lambda hz: 1000 + 0j
-        self.done(gp.start_run(2), 90)
-        # 6 frequencies x 2 levels, the autoranged cell (2, 2, 1) and its 10 neighbours each
-        self.assertEqual(len(gp.windows), 132)
-        self.assertEqual(gp.table.item(2, 3).text(), "132")
-        self.assertEqual(gp.progress.value(), 1000)
-        self.assertIn("132 windows of resistor 3", gp.status.text())
-        self.assertIsNone(self.lc_meter.lock)                              # released at the end
-        self.lc_meter.dut_fn = lambda hz: 0.05 + 0.01j
-        self.done(gp.run_shortopen("short"), 90)
-        self.assertEqual((gp.short_takes, len(gp.shortopen)), (1, 96))
-        gp.clear_data()
-        self.assertEqual((len(gp.windows), len(gp.shortopen), gp.short_takes), (0, 0, 0))
-        self.assertEqual(gp.table.item(2, 3).text(), "0")
-
-    def test_solve_and_write_gain(self):
-        gp = self.gp
-        while gp.table.rowCount() > 3:
-            gp.table.removeRow(3)
-        for r, v in enumerate((100.0, 1000.0, 10000.0)):
-            gp.table.item(r, 1).setText("%g" % v)
-        gp.windows = ts.decade_run()                      # injected factors, three decades
-        self.done(gp.solve())
-        self.assertEqual(gp.result.written_frequencies(), [1000])
-        self.assertIn("1000 Hz: GAIN written", gp.report.toPlainText())
-        self.assertTrue(gp.write_button.isEnabled())
-        self.done(gp.write_gain(), 30)
-        title, text = self.asked[-1]
-        self.assertEqual(title, "Write the gain factors")
-        self.assertIn("1000 Hz", text)
-        self.assertIn(".ocal backup", text)
-        rec, secs = self.sections()
-        self.assertEqual((rec.sequence, sorted(secs)), (1, [0, 1]))
-        gain = lc.unpack_gain(secs[lc.SEC_GAIN])
-        self.assertEqual((gain[2].zeta_mag_mask, gain[2].nu_phase_mask), (ts.MASK_Z, ts.MASK_N))
-        self.assertTrue(lc.unpack_meta(secs[lc.SEC_META])[1].startswith("gain cal "))
-        self.assertTrue(list((self.tmp_backups() / ("LC1020E-" + LC_SERIAL)).glob("*.ocal")))
-        self.assertTrue(wait(lambda: "slot 0, sequence 1" in gp.info_label.text()))
-        self.assertTrue(wait(lambda: "GAIN at 1000 Hz" in gp.sections_label.text()))
-
-    def tmp_backups(self):
-        from pathlib import Path
-        return Path(self.tmp.name) / "backups"
-
-    def test_write_gain_not_confirmed_sends_nothing(self):
-        gp = self.gp
-        while gp.table.rowCount() > 3:
-            gp.table.removeRow(3)
-        for r, v in enumerate((100.0, 1000.0, 10000.0)):
-            gp.table.item(r, 1).setText("%g" % v)
-        gp.windows = ts.decade_run()
-        self.done(gp.solve())
-        self.answers.append(None)
-        self.assertIsNone(gp.write_gain())
-        self.assertNotIn(lc.OCAL_WRITE, self.lc_meter.cmds())
-        self.assertIn("not confirmed", gp.status.text())
+        for name in ("start_button", "write_button", "table", "solve"):
+            self.assertFalse(hasattr(gp, name), name)                      # the gain card is gone (D9)
+        self.assertTrue(gp.info_button.isEnabled())
 
     def test_constants_clip_and_settle(self):
         gp = self.gp
@@ -741,7 +660,7 @@ class Lc1020eOcalPages(Bench):
         gp.kind_combo.setCurrentIndex(gp.kind_combo.findData(2))
         gp.trace_freq.setCurrentIndex(2)                                   # 1000 Hz
         self.done(gp.measure_trace(), 60)
-        self.assertEqual(gp.settle_table.item(2, 2).text(), "55")          # derived in test_ocal_solve
+        self.assertEqual(gp.settle_table.item(2, 2).text(), "55")          # derived in test_ocal_constants
         self.assertIn("kind 2 at 1000 Hz: 55 ms", gp.status.text())
         self.assertEqual(self.lc_meter.trace["state"], 0)
 
@@ -875,6 +794,178 @@ def ts_body(note: str) -> bytes:
 
 
 # ----------------------------------------------------------------------------------------------
+class Lc1020eWizard(Bench):
+    """The Calibrate page (WIZARD_DESIGN 2, 3.6) on the fake's wizard model: every step in both themes, a whole
+    session through the PromptBridge, Cancel through the bridge, and the 30-minute limit. The session gets a
+    sleep that returns at once (the after-check waits seconds between readings on a meter)."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        from fnirsi_companion.core import paths
+        docs = os.path.join(self.tmp.name, "docs")
+        patcher = mock.patch.object(paths, "documents_dir", lambda: docs)   # References: never the user's
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.lc_meter.caps = fl.WIZARD_CAPS
+        self.lc_meter.wizard_model()
+        self.lc_meter.factor_fn = lambda fi, c5, c6, c8: complex(1.0 + 0.003 * (c8 + 1), 0.0005 * c6) * \
+            complex(1.0 + 0.002 * c5, -0.0004 * c5)
+        self.plug(LC_PORT)
+        self.assertTrue(self.connected("LC1020E"))
+        self.wiz = self.page("Calibrate")
+        self.wiz._time = {"sleep": lambda s: None}
+        self.wiz.bridge.asked.connect(self.connect_part)
+
+    def connect_part(self, part, again, note):
+        if part.kind == "resistor":
+            self.lc_meter.connect("resistor", part.value)
+        else:
+            self.lc_meter.connect(part.kind)
+
+    def sheet(self):
+        from fnirsi_companion.core import refprofile as rp
+        p = rp.dmmcheck_profile({"r100": 100.02, "r1k": 999.87, "r10k": 9998.1, "r100k": 100012.0},
+                                "TEST-0001", "11/23/2026", 23.0, "typed")
+        for part in p.parts:
+            part.confirmed = True
+        return p
+
+    def to_run_step(self):
+        from fnirsi_companion.ui.lc1020e import wizard as wz
+        w = self.wiz
+        w.steps[wz.P_WELCOME].start_button.click()
+        self.assertEqual(w.stack.currentIndex(), wz.P_CHECK)
+        self.assertTrue(wait(lambda: w.next_button.isEnabled(), 20), w.status.text())
+        w.next_button.click()
+        w.steps[wz.P_REFS].set_sheet(self.sheet(), fresh=True)
+        self.assertTrue(w.next_button.isEnabled(), w.steps[wz.P_REFS].problems.text())
+        w.next_button.click()
+        w.steps[wz.P_CONNECT].ready_box.setChecked(True)
+        w.next_button.click()
+        self.assertEqual(w.stack.currentIndex(), wz.P_RUN)
+        return w.steps[wz.P_RUN]
+
+    def answer_prompts(self, panel, finished, limit=40):
+        """Presses Continue at every prompt until finished() (at most `limit` prompts)."""
+        for _ in range(limit):
+            self.assertTrue(wait(lambda: panel.button.isEnabled() or finished(), 60))
+            if finished():
+                return
+            panel.button.click()
+        self.fail("more than %d prompts" % limit)
+
+    def test_every_step_in_both_themes(self):
+        w = self.wiz
+        for theme in ("dark", "light"):
+            self.settings.set("theme", theme)
+            self.win.apply_theme()
+            self.win.resize(1100, 720)
+            self.win.show()
+            self.win.select_view("calibrate")
+            for i in range(len(w.steps)):
+                w.go(i)
+                QApplication.processEvents()
+                self.assertEqual(w.stack.currentIndex(), i)
+                img = self.win.grab()
+                self.assertFalse(img.isNull())
+                self.assertEqual((img.width(), img.height()), (1100, 720))
+        self.win.hide()
+        w.reset()
+        self.settle()
+
+    def test_whole_session_through_the_bridge(self):
+        from fnirsi_companion.ui.lc1020e import wizard as wz
+        w = self.wiz
+        run = self.to_run_step()
+        self.assertTrue(run.start_button.isEnabled(), run.plan_label.text())
+        run.start_button.click()
+        self.answer_prompts(run.prompt, lambda: run.result is not None)
+        self.settle(60)
+        self.assertTrue(run.result.ok, run.result.text)
+        self.assertEqual(run.progress.value(), 1000)
+        w.next_button.click()
+        res = w.steps[wz.P_RESULT]
+        self.assertTrue(wait(lambda: res.fit is not None, 30))
+        self.assertTrue(res.fit.written)
+        self.assertGreater(res.table.rowCount(), 0)
+        self.assertTrue(wait(lambda: w.next_button.isEnabled()))
+        w.next_button.click()
+        wr = w.steps[wz.P_WRITE]
+        wr.write_button.click()
+        self.assertEqual(self.asked[-1][0], "Write the calibration")
+        self.assertTrue(wait(lambda: wr.report is not None, 30))
+        self.settle(30)
+        self.assertEqual(wr.report.outcome, "written", wr.report.text)
+        w.next_button.click()
+        rt = w.steps[wz.P_RETAKE]
+        self.assertEqual(w.stack.currentIndex(), wz.P_RETAKE)
+        self.assertFalse(rt.buttons["open"].isEnabled())                  # the short first
+        rt.buttons["short"].click()
+        self.assertTrue(wait(lambda: rt.done.get("short"), 30), rt.texts["short"].text())
+        self.settle(30)
+        self.lc_meter.connect("open")
+        rt.buttons["open"].click()
+        self.assertTrue(wait(lambda: rt.final is not None, 30), rt.texts["open"].text())
+        self.settle(30)
+        self.assertTrue(rt.final, rt.final_label.text())
+        w.next_button.click()
+        ac = w.steps[wz.P_AFTER]
+        ac.start_button.click()
+        self.answer_prompts(ac.prompt, lambda: ac.result is not None)
+        self.settle(60)
+        self.assertEqual(ac.table.rowCount(), 24)
+        self.assertTrue(w.next_button.isEnabled(), ac.result_label.text())
+        w.next_button.click()
+        fin = w.steps[wz.P_FINISH]
+        self.assertIn("Corrected frequencies", fin.summary.toPlainText())
+        self.assertEqual(w.session.step, "finished")
+        self.assertFalse(run.prompt.button.isEnabled())                   # the run's panel took no prompt
+
+    def test_cancel_at_a_prompt(self):
+        from fnirsi_companion.ui.lc1020e import wizard as wz
+        w = self.wiz
+        run = self.to_run_step()
+        run.start_button.click()
+        self.assertTrue(wait(lambda: run.prompt.button.isEnabled(), 30))
+        self.assertTrue(w.bridge.waiting)
+        w.cancel_button.click()                                           # a job runs: it is asked to stop
+        self.assertTrue(wait(lambda: run.result is not None, 30))
+        self.settle(30)
+        self.assertFalse(run.result.ok)
+        self.assertIn("cancelled", run.result.text)
+        self.assertEqual(run.result.restore_failures, [])
+        self.assertIsNone(self.lc_meter.lock)
+        self.assertEqual(self.lc_meter.freq, 1000)
+        self.assertEqual(self.lc_meter.speed, 1)
+        self.assertEqual(w.stack.currentIndex(), wz.P_RUN)
+        self.assertNotIn(lc.OCAL_WRITE, self.lc_meter.cmds())
+        w.cancel_button.click()                                           # no job: back to the start
+        self.assertEqual(w.stack.currentIndex(), wz.P_WELCOME)
+        self.assertIsNone(w.session)
+
+    def test_start_is_disabled_above_thirty_minutes(self):
+        from fnirsi_companion.core import qcal_session as qs, refprofile as rp
+        from fnirsi_companion.ui.lc1020e import wizard as wz
+        w = self.wiz
+        self.to_run_step()
+        n = qs.max_parts() + 1
+        parts = [rp.own_part("R%d" % k, rp.DmmSpec(1000.0 * (k + 1), 0.0005, 0.0, 0.01, 0.0)) for k in range(n)]
+        w.session.profile = rp.RefProfile(rp.FORMAT, "own", "", "", None, parts, None, "too many")
+        w.go(wz.P_RUN)
+        run = w.steps[wz.P_RUN]
+        self.assertFalse(run.start_button.isEnabled())
+        self.assertIn("more than 30 minutes", run.plan_label.text())
+        refs = w.steps[wz.P_REFS]
+        refs.choice.setCurrentIndex(1)
+        refs.own_table.setRowCount(0)
+        for k in range(n):
+            refs.add_own(["R%d" % k, "%g" % (1000.0 * (k + 1)), "0.05", "0", "0.01", "0", "", ""])
+        self.assertIn("more than 30 minutes", refs.problems.text())
+        self.assertFalse(refs.ready())
+
+
+# ----------------------------------------------------------------------------------------------
 class Lc1020eNoOcalPages(Bench):
     """A meter without capability bit 26: the area's pages are built, their controls are off and
     nothing is sent to the area."""
@@ -882,17 +973,19 @@ class Lc1020eNoOcalPages(Bench):
     def test_controls_are_off_and_nothing_is_sent(self):
         self.plug(LC_PORT)
         self.assertTrue(self.connected("LC1020E"))
-        gp = self.page("Gain calibration")
-        for w in (gp.start_button, gp.info_button, gp.write_button, gp.capture_button):
+        gp = self.page("Calibration area (advanced)")
+        for w in (gp.info_button, gp.sweep_button, gp.capture_button, gp.write_const_button):
             self.assertFalse(w.isEnabled())
-        self.assertIn("capability bit 26", gp.start_button.toolTip())
+        self.assertIn("capability bit 26", gp.info_button.toolTip())
         lcr = self.page("LCR")
         self.assertFalse(lcr.ocal)
         self.assertTrue(lcr.vac_row.isHidden() and lcr.gain_row.isHidden())
         bp = self.page("Backup")
         self.assertFalse(bp.ocal_backup_button.isEnabled())
         self.assertFalse(bp.ocal_restore_button.isEnabled())
-        self.assertEqual([c for c in self.lc_meter.cmds() if 0x30 <= c <= 0x37], [])
+        wiz = self.page("Calibrate")
+        self.assertTrue(wiz.steps[0].resume_button.isHidden())             # nothing to finish, nothing asked
+        self.assertEqual([c for c in self.lc_meter.cmds() if 0x30 <= c <= 0x38], [])
 
 
 class C2c53tPages(Bench):
@@ -1191,7 +1284,7 @@ class Look(Bench):
         self.plug(LC_PORT)
         self.lc_meter.pending.append((lc.MEASURE, fl.build_measure()))
         self.done(self.page("Diagnostics").ping())
-        self.assertEqual(len(self.show_every_view()), 18)
+        self.assertEqual(len(self.show_every_view()), 20)
 
     def test_every_view_of_the_2c53t(self):
         self.plug(C2_PORT)

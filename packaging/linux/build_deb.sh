@@ -5,6 +5,10 @@
 #
 # TAG is the release tag vA.B.C (any other text gives the version 0.0.0~TEXT).  Everything the program needs is inside
 # the package except libxcb-cursor0 (Qt's xcb platform plug-in needs it), which the package depends on, and the C library.
+# The OCR engine is bundled in the program folder under /opt (_internal/ocr, packaging/companion.spec; owner decision
+# D8, one engine version in every package), so the package does not depend on Debian's tesseract-ocr.  dpkg removes
+# everything the package installed; the per-user folders in home directories are not the package's (the program's
+# Settings > Remove program data removes them).
 # The package installs the udev rule 60-fnirsi.rules and reloads the rules.  Installed by a double click (the software
 # centre) or with "sudo apt install ./OUT.deb"; after the first install, plug the meter in again.
 set -eu
@@ -70,8 +74,10 @@ Priority: optional
 Homepage: https://github.com/zombu4/fnirsi-companion
 Description: Companion program for the FNIRSI 2C53T and LC1020E
  Finds the meter on USB and shows its pages: live readings, recording to CSV,
- oscilloscope traces, meter information and firmware updates. Installs the
- udev rule that lets the logged-in user open the meter's serial port.
+ oscilloscope traces, meter information, firmware updates and the LC1020E
+ calibration wizard (reference values typed in or read from a photo of the
+ certificate with the bundled Tesseract OCR engine). Installs the udev rule
+ that lets the logged-in user open the meter's serial port.
 CTRL
 dpkg-deb --root-owner-group --build "$pkg" "$out"
 echo "build_deb: $out ($version)"

@@ -109,6 +109,14 @@ class CancelToken:
         if self._requested:
             raise Cancelled("cancelled by the user")
 
+    def clear(self) -> None:
+        """Forgets an accepted request. For a job that caught the Cancelled itself and goes on with
+        steps that must run to their end (the calibration wizard's restore after a cancelled run):
+        without this every later cancel point and the end of every later phase would raise
+        again."""
+        with self._lock:
+            self._requested = False
+
 
 _scope = threading.local()
 
