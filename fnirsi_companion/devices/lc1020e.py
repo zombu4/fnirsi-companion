@@ -2196,12 +2196,13 @@ class LC1020E(Device):
         elif e.status == 5 and len(e.data) >= 6:
             e.record = OcalWriteResult(*struct.unpack_from("<BBI", e.data))
 
-    def ocal_write(self, body: bytes, confirm: str, chunk: int = OCAL_CHUNK_MAX) -> OcalWriteResult:
+    def ocal_write(self, body: bytes, confirm: str, chunk: int = OCAL_CHUNK_MAX, before_send=None) -> OcalWriteResult:
         """OCAL_WRITE of a whole record body (OCD 1.2, 4.1): checked on the host with the rules
         of OCD 2.4 (OcalValidationError before anything is sent), the .ocal backup of both slots
         first, then chunks of `chunk` bytes with the CRC-32 of the whole body. Status 7 repeats
         the transfer from offset 0 (as SL 9.4). Returns the commit result, active slot and
-        sequence; a commit result other than 0 raises DeviceError."""
+        sequence; a commit result other than 0 raises DeviceError. before_send(), when given, is called
+        once after the checks and the backup, right before the first chunk is sent."""
         self._need_confirm(confirm)
         if not 1 <= chunk <= OCAL_CHUNK_MAX:
             raise ValueError("chunk 1..502 bytes")
@@ -2209,6 +2210,8 @@ class LC1020E(Device):
         validate_body(body)
         self._ocal_backup_before()
         crc = crc32(body)
+        if before_send is not None:
+            before_send()
         for attempt in range(WRITE_BLOCK_RETRIES):
             try:
                 return self._ocal_write_once(body, chunk, crc)

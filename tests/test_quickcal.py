@@ -13,6 +13,7 @@ import math
 import struct
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -302,6 +303,7 @@ class Write(unittest.TestCase):
         r.m.connect("open")
         self.assertTrue(r.s.retake("open", "OK").ok)
         self.assertTrue(r.s.retake_status()[0])
+        r.s.write_sent = False                                   # as a later write of the same body (rule under test)
         rep = r.s.write("OK")                                    # the same GAIN once more
         self.assertEqual(rep.outcome, "written", rep.text)
         self.assertFalse(r.s.retake_needed)
@@ -345,6 +347,65 @@ class WriteFaults(unittest.TestCase):
         again = r.s.recheck_write()
         self.assertEqual(again.outcome, "stopped")
 
+    def test_read_back_lost_after_the_commit_never_writes_again(self):
+        # critique 2026-12-05 #1: a read-back that raised must not re-enable the write
+        r = Rig(self)
+        r.fitted()
+        r.m.readback_lost = True
+        rep = r.s.write("OK")
+        self.assertEqual(rep.outcome, "stopped", rep.text)
+        self.assertIn("a record was committed", rep.text)
+        self.assertTrue(r.s.write_sent)
+        with self.assertRaises(qs.WriteRefused):
+            r.s.plan_write()
+        self.assertEqual(r.s.write("OK").outcome, "refused")
+        self.assertEqual(len(r.write_starts()), 1)
+        r.m.readback_lost = False
+        self.assertEqual(r.s.recheck_write().outcome, "written")
+
+    def test_backup_failure_before_the_write_sends_nothing(self):
+        # critique #7: step "writing" only once the first chunk goes out
+        r = Rig(self)
+        r.fitted()
+        with mock.patch.object(r.b.dev, "_ocal_backup_before", side_effect=OSError(28, "No space left on device")):
+            rep = r.s.write("OK")
+        self.assertEqual(rep.outcome, "refused", rep.text)
+        self.assertIn("nothing was sent", rep.text)
+        self.assertEqual((r.s.step, r.s.write_sent), ("fitted", False))
+        self.assertEqual(r.write_starts(), [])
+        r.s.plan_write()                                          # a new confirmation may write
+
+    def test_resumed_session_offers_no_undo_and_compares_no_settings(self):
+        # critique #2 and #4: a record found after a resume is not known to be this session's
+        r = Rig(self)
+        r.fitted()
+        r.m.readback_lost = True
+        self.assertEqual(r.s.write("OK").outcome, "stopped")
+        s2 = qs.QuickCalSession.resume(r.b.dev, r.folders, now=r.b.now, sleep=lambda s: None,
+                                       clock=FakeClock(0.001))
+        self.assertEqual((s2.step, s2.write_sent, s2.resumed), ("writing", True, True))
+        r.m.readback_lost = False
+        r.m.corrupt_readback = True
+        rep = s2.recheck_write()
+        self.assertEqual(rep.outcome, "mismatch", rep.text)
+        self.assertFalse(rep.undo_ok)
+        self.assertFalse(any(m.startswith("settings copy") for m in rep.mismatches), rep.mismatches)
+        self.assertTrue(any("not compared" in m for m in rep.mismatches))
+        with self.assertRaises(qs.WriteRefused):
+            s2.rollback("OK")
+        self.assertNotIn("revoke", [op[0] for op in r.m.ocal_ops])
+
+    def test_undo_refused_when_the_active_record_changed(self):
+        r = Rig(self)
+        r.fitted()
+        r.m.corrupt_readback = True
+        rep = r.s.write("OK")
+        self.assertTrue(rep.undo_ok)
+        r.s.write_report.result = lc.OcalWriteResult(0, 1 - rep.result.slot, rep.result.sequence + 1)
+        with self.assertRaises(qs.WriteRefused):
+            r.s.rollback("OK")
+        self.assertNotIn("revoke", [op[0] for op in r.m.ocal_ops])
+
 
 class Retake(unittest.TestCase):
     def test_lead_check_refuses_open_leads(self):
@@ -370,6 +431,25 @@ class Retake(unittest.TestCase):
         self.assertTrue(rep.factory_changes[0].startswith("copy A"))
         self.assertTrue(Path(rep.backup).is_file())
         self.assertNotIn("short", r.s.retakes)
+
+    def test_sweep_answer_lost_blocks_a_new_start_until_compared(self):
+        # critique #5: an unknown end of the sweep, the factory table compared before any new CALIBRATE
+        r = Rig(self)
+        r.written()
+        r.m.cal_lost = True
+        rep = r.s.retake("short", "OK")
+        self.assertFalse(rep.ok)
+        self.assertIn("not known", rep.text)
+        self.assertIn("short", r.s.retake_unknown)
+        r.m.cal_lost = False
+        n = len(r.sent(lc.CALIBRATE))
+        self.assertIn("Check the factory table", r.s.retake("short", "OK").text)
+        self.assertEqual(len(r.sent(lc.CALIBRATE)), n)           # no second start
+        (kind, chk), = r.s.retake_check()
+        self.assertEqual(kind, "short")
+        self.assertIn("unchanged", chk.text)
+        self.assertEqual(r.s.retake_unknown, {})
+        self.assertTrue(r.s.retake("short", "OK").ok)
 
     def test_resume_at_written_offers_the_retake(self):
         r = Rig(self)
@@ -494,6 +574,23 @@ class AfterCheckState(unittest.TestCase):
         sets = [tuple(p[:2]) for p in r.sent(lc.LCR_SET)]
         self.assertEqual(sets[:4], [(4, 0), (6, 0), (5, 0), (3, r.s.level)])
         self.assertEqual(len(ac.rows), 6)                         # the first part's six frequencies
+        r.assert_found_state()
+
+    def test_restore_failure_of_the_after_check_is_kept_and_restored_again(self):
+        # critique #6: the failures stay in the session, the summary names them, "Restore again" clears them
+        r = Rig(self)
+        r.written()
+        self.assertTrue(r.s.retake("short", "OK").ok)
+        r.m.connect("open")
+        self.assertTrue(r.s.retake("open", "OK").ok)
+        r.m.busy_setting = 6                                      # LCR_SET speed answers status 4
+        ac = r.s.after_check(r.prompt)
+        self.assertTrue(any(f.startswith("LCR_SET speed") for f in ac.restore_failures), ac.restore_failures)
+        self.assertEqual(r.s.restore_failures, ac.restore_failures)
+        self.assertIn("NOT RESTORED", r.s.summary_text())
+        r.m.busy_setting = None
+        self.assertEqual(r.s.restore_again(), [])
+        self.assertNotIn("NOT RESTORED", r.s.summary_text())
         r.assert_found_state()
 
 
@@ -667,6 +764,16 @@ class SheetParse(unittest.TestCase):
     def test_missing_fields(self):
         f = so.parse_zlm20(so.parse_tsv(tsv(SHEET_LINES[:3])))
         self.assertEqual(so.missing(f), ["r100", "r1k", "r10k", "r100k"])
+
+
+class SheetValueText(unittest.TestCase):
+    def test_read_values_are_shown_unrounded(self):
+        # critique #8: the text the user ticks is the value saved, every digit
+        from fnirsi_companion.ui.lc1020e import sheet
+        self.assertEqual(sheet._show("r100k", 100012.3), "100012.3")
+        self.assertEqual(sheet._show("r100", 99.98654), "99.98654")
+        self.assertEqual(sheet._show("r1k", 1000.0), "1000")
+        self.assertEqual(float(sheet._show("c1", 9.6312e-07)), 9.6312e-07)
 
 
 class OcrEngine(unittest.TestCase):

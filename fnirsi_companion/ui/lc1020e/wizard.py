@@ -861,7 +861,7 @@ class WriteStep(Step):
         s = self.session
         if s is None:
             return
-        if s.step == "writing" and self.report is None:
+        if (s.step == "writing" or s.write_sent) and self.report is None:
             self.text.setText("A write of this session did not end in a known state.")
             self.write_button.setEnabled(False)
             self.recheck_button.show()
@@ -889,7 +889,15 @@ class WriteStep(Step):
         self.write_button.setEnabled(False)
         return self.page.run("calibration write", lambda p: s.write(word, p), self.show, exclusive=True,
                              progress=lambda f, _t: self.progress.setValue(int(f * 1000)),
-                             failed=lambda _e: self.write_button.setEnabled(True))
+                             failed=self._write_failed)
+
+    def _write_failed(self, _e) -> None:
+        """An error the session did not turn into a report: once a chunk was sent only the check may follow."""
+        s = self.session
+        sent = s is not None and s.write_sent
+        self.write_button.setEnabled(not sent)
+        self.recheck_button.setVisible(sent)
+        self.page.update_nav()
 
     def show(self, rep) -> None:
         self.report = rep
@@ -897,11 +905,13 @@ class WriteStep(Step):
         self.result_label.setText(rep.text)
         self.result_label.setStyleSheet("color: %s" % _colour(rep.outcome == "written"))
         mism = rep.outcome == "mismatch"
-        self.undo_button.setVisible(mism)
+        self.undo_button.setVisible(mism and rep.undo_ok)
         self.restore_a.setVisible(mism and any(m.startswith("settings copy A") for m in rep.mismatches))
         self.restore_b.setVisible(mism and any(m.startswith("settings copy B") for m in rep.mismatches))
         self.recheck_button.setVisible(rep.outcome == "stopped")
-        self.write_button.setEnabled(rep.outcome in ("nothing committed", "refused"))
+        s = self.session
+        self.write_button.setEnabled(rep.outcome in ("nothing committed", "refused")
+                                     and not (s is not None and s.write_sent))
         self.page.say("write: %s" % rep.text)
         self.page.update_nav()
 
@@ -958,6 +968,11 @@ class RetakeStep(Step):
             self.buttons[kind], self.texts[kind] = b, t
             card.add(row(b))
             card.add(t)
+        self.check_button = QPushButton("Check the factory table")
+        self.check_button.setObjectName("retake_check")
+        self.check_button.clicked.connect(lambda: self.check())
+        self.check_button.hide()
+        card.add(row(self.check_button))
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress_text = label("", "hint", word_wrap=True)
@@ -978,8 +993,24 @@ class RetakeStep(Step):
         self._buttons()
 
     def _buttons(self) -> None:
-        self.buttons["short"].setEnabled(not self.done.get("short"))
-        self.buttons["open"].setEnabled(bool(self.done.get("short")) and not self.done.get("open"))
+        s = self.session
+        unknown = bool(s is not None and s.retake_unknown)        # a sweep's end not known: compare first
+        self.check_button.setVisible(unknown)
+        self.buttons["short"].setEnabled(not unknown and not self.done.get("short"))
+        self.buttons["open"].setEnabled(not unknown and bool(self.done.get("short")) and not self.done.get("open"))
+
+    def check(self):
+        s = self.session
+        self.check_button.setEnabled(False)
+
+        def done(results):
+            self.check_button.setEnabled(True)
+            for kind, rep in results:
+                self.show(kind, rep)
+            self._buttons()
+
+        return self.page.run("factory table check", lambda _p: s.retake_check(), done, exclusive=True,
+                             failed=lambda _e: (self.check_button.setEnabled(True), self._buttons()))
 
     def retake(self, kind: str):
         s = self.session
@@ -1074,7 +1105,11 @@ class AfterStep(Step):
         self.table.verticalHeader().hide()
         self.table.setMinimumHeight(TABLE_H)
         self.result_label = label("", "label", word_wrap=True)
-        card.add(row(self.start_button))
+        self.restore_button = set_kind(QPushButton("Restore again"), "primary")
+        self.restore_button.setObjectName("after_restore")
+        self.restore_button.clicked.connect(lambda: self.restore_again())
+        self.restore_button.hide()
+        card.add(row(self.start_button, self.restore_button))
         card.add(self.prompt)
         card.add(self.progress)
         card.add(self.table)
@@ -1100,15 +1135,35 @@ class AfterStep(Step):
             if res.restore_failures:
                 text += "; the meter's settings were not all restored: " + "; ".join(res.restore_failures)
             self.result_label.setText(text)
-            self.start_button.setEnabled(res.cancelled or bool(res.text))
+            self.restore_button.setVisible(bool(res.restore_failures))
+            self.start_button.setEnabled((res.cancelled or bool(res.text)) and not res.restore_failures)
             self.page.update_nav()
 
         return self.page.run("after-check", lambda p: s.after_check(self.page.bridge.wait, p), done, exclusive=True,
                              progress=lambda f, _t: self.progress.setValue(int(f * 1000)),
                              failed=lambda _e: self.start_button.setEnabled(True))
 
+    def restore_again(self):
+        s = self.session
+        self.restore_button.setEnabled(False)
+
+        def done(fails):
+            self.restore_button.setEnabled(True)
+            self.restore_button.setVisible(bool(fails))
+            self.result_label.setText("restore: %s" % ("; ".join(fails) if fails else
+                                                       "the meter's settings are back as found"))
+            self.result_label.setStyleSheet("color: %s" % _colour(not fails))
+            if self.result is not None:
+                self.result.restore_failures = list(fails)
+                self.start_button.setEnabled((self.result.cancelled or bool(self.result.text)) and not fails)
+            self.page.update_nav()
+
+        return self.page.run("restore", lambda _p: s.restore_again(), done, exclusive=True,
+                             failed=lambda _e: self.restore_button.setEnabled(True))
+
     def ready(self) -> bool:
-        return self.result is not None and not self.result.cancelled and not self.result.text
+        return (self.result is not None and not self.result.cancelled and not self.result.text
+                and not self.result.restore_failures)
 
 
 class FinishStep(Step):

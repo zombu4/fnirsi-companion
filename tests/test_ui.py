@@ -539,6 +539,7 @@ class Lc1020ePages(Bench):
         d = self.tmp.name
         docs, cache = os.path.join(d, "Documents", paths.APP_NAME), os.path.join(d, "cache", paths.APP_NAME)
         with mock.patch.object(paths, "home", lambda: d), mock.patch.object(paths, "cache_dir", lambda: cache), \
+                mock.patch.object(paths, "config_dir", lambda: os.path.join(d, "cfg")), \
                 mock.patch.object(paths, "documents_dir", lambda: docs):
             os.makedirs(cache)
             os.makedirs(os.path.join(d, "rec"), exist_ok=True)

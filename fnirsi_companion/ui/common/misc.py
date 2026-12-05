@@ -242,8 +242,11 @@ class PreferencesPage(Page):
         failed, removed = [], False
         if own and self.ctx.asker("Remove program data", "Also remove the program's settings and cache?\n\n"
                                   + "\n".join(own)):
-            failed += datafolders.remove_own(own)
+            bad, kept = datafolders.remove_own(own, pairs)
+            failed += bad
             removed = True
+            if kept:
+                self.say("kept because a data folder of yours is inside: %s" % ", ".join(kept))
         if users and self.ctx.asker(
                 "Remove program data",
                 "Also remove your recordings, calibration sessions, reference profiles and the BACKUPS OF YOUR "

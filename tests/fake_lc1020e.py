@@ -302,6 +302,8 @@ class FakeMeter:
         self.cal_touches_factory = False      # CALIBRATE changes a copy A byte below 0x5A4
         self.cal_status = 2                   # CALIBRATE: 2 finish, 3 fail
         self.corrupt_readback = False         # OCAL_READ answers one body byte changed after a commit
+        self.readback_lost = False            # OCAL_READ gives no answer after a commit
+        self.cal_lost = False                 # CALIBRATE runs and saves, its answer is lost
         self.write_fault = None               # OCAL_WRITE fault (WIZARD_DESIGN 8.1 item 10), see _c_32
         self.ref_i = 0                        # OCAL_RAW byte 22 bit 1 in the wizard model
         self.ocal_level_v = 0.0               # OCAL_LEVEL amplitude (RAM only)
@@ -554,6 +556,8 @@ class FakeMeter:
             a = bytearray(self.copies[0])
             a[0x100] ^= 0xFF
             self.copies[0] = bytes(a)
+        if self.cal_lost:
+            return None, b""
         return 0, struct.pack("<BBIBB", 2, t, 0 | 0x44 << 8 | 1 << 16, 0xFF, 0)
 
     def _c_50(self, p):
@@ -896,6 +900,8 @@ class FakeMeter:
         slot, off, n = struct.unpack("<BHH", p)
         if slot > 1 or not 1 <= n <= 256 or off + n > 0x2000:
             return 2, b""
+        if self.readback_lost and any(op[0] == "program" for op in self.ocal_ops):
+            return None, b""
         d = bytearray(self.slots[slot][off:off + n])
         if self.corrupt_readback and any(op[0] == "program" and op[1] == slot for op in self.ocal_ops) \
                 and off <= 0x50 < off + n:

@@ -84,7 +84,8 @@ Then unplug and re-plug the meter. (The AppImage also carries the file under `us
 - **Windows**: Settings > Apps, or "Uninstall FNIRSI Companion" in the Start menu. Everything the installer put into
   the program folder is removed. Then two questions, both answered **No** unless you click Yes:
   1. "Also remove the program's settings and cache?" (the folders `FNIRSI Companion` in `%APPDATA%` and
-     `%LOCALAPPDATA%`).
+     `%LOCALAPPDATA%`). A folder that holds one of your data folders (a backups folder chosen inside it, for
+     example) is kept, and the last message names it.
   2. "Also remove your recordings, calibration sessions, reference profiles and the backups of your meters'
      calibration?" The backups are the only copy of each meter's calibration, serial and options outside the meter.
      Only the files and folders the program created are removed (meter backup folders `LC1020E-<id>` and
@@ -208,11 +209,14 @@ new record does not carry over. Then, each step with its result line:
    back byte for byte as sent, and both settings copies are unchanged.
 
 If the read-back finds a difference, the wizard stops on this page, lists the differences and offers "Undo this write"
-(and, if a settings copy changed, "Restore the settings copies from" the backup of step 1). If the write itself ends in
-an error, the wizard never sends it again by itself: it asks the meter what happened. A record was stored: the
-read-back runs. Nothing was stored: the page says "nothing was committed", and a new write needs a new `OK`. A
-transfer was left open, or the meter cannot say: the wizard stops, shows what the meter reports and offers only the
-backups. Cancel is not possible during steps 3 and 4.
+(and, if a settings copy changed, "Restore the settings copies from" the backup of step 1). "Undo this write" is offered
+only in the session that sent the write and only while the meter still uses that record; otherwise roll back from
+Meter settings > Backup. If the write itself ends in an error, the wizard never sends it again: it asks the meter what
+happened. A record was stored: the read-back runs. Nothing was stored: the page says "nothing was committed", and a new
+write needs a new `OK`. A transfer was left open, the meter cannot say, or the read-back could not be finished: the
+wizard stops, shows what the meter reports and offers "Check the calibration area again" and the backups; Write stays
+off. Cancel is not possible during steps 3 and 4. A session finished later ("Finish the interrupted calibration") does
+not compare the settings copies again: they may have changed since (a short or open taken in between).
 
 ### 9. Short and open again
 
@@ -222,7 +226,9 @@ the lead check reads the leads three times, 2 s apart: the short needs less than
 than 100 kohm. Otherwise nothing is started and the page says, for example, "The leads read 5e7 ohm, not a short: clip
 the leads together and press Check again". Each kind then makes its own settings backup and runs the meter's own
 sweep; afterwards the factory table in both settings copies is compared with that backup. A change stops the wizard
-with "Restore copy A / B from" the backup file. When both are done the meter must no longer ask for a retake. You can
+with "Restore copy A / B from" the backup file. If the meter's answer to the sweep is lost (cable, timeout), the meter
+may still be measuring: wait until it shows its measure screen, then press "Check the factory table"; only after that
+comparison can the sweep be started again. When both are done the meter must no longer ask for a retake. You can
 cancel between the short and the open; a running sweep runs to its end. If you leave the wizard here, the first page
 offers "Finish the interrupted calibration" next time.
 
@@ -253,7 +259,8 @@ not yet established; the record card on Meter settings says when the meter asks 
 | run data refused | the run's data are not complete: nothing is written; run again |
 | putting the meter back failed | press "Restore again"; nothing is written until it succeeds |
 | the write ended in an error | follow the page: a stored record gets its read-back, "nothing was committed" needs a new `OK`, an open transfer stops the wizard (keep the backups) |
-| after-check could not put the settings back | the failed steps are named: set them on the meter by hand or start the check again |
+| after-check could not put the settings back | the failed steps are named (also in the summary): press "Restore again", or set them on the meter by hand |
+| the end of the short / open sweep is not known | wait for the meter's measure screen, then "Check the factory table" |
 | no frequency would be corrected | "Finish without writing"; check the references and their values |
 | the correction fails the program's value checks | nothing is written; run again, and check the references |
 | "not confirmed, nothing was sent" | type exactly `OK` |

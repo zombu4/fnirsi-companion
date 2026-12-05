@@ -373,8 +373,9 @@ class SheetDialog(QDialog):
 
 
 def _show(key: str, v) -> str:
+    """A read value as text without rounding: the shortest text that gives back the same number (the user ticks
+    exactly what will be saved, every digit the OCR read)."""
     if isinstance(v, str):
         return v
-    if key.startswith("r"):
-        return "%.6g" % v
-    return "%g" % v
+    t = repr(float(v))
+    return t[:-2] if t.endswith(".0") else t

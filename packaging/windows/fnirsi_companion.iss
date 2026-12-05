@@ -149,9 +149,9 @@ begin
       else begin
         Kind := LowerCase(Trim(Copy(Lines[I], 1, P - 1)));
         Folder := Copy(Lines[I], P + 1, Length(Lines[I]));
-        if ((Kind = 'config') or (Kind = 'cache')) and
-           (CompareText(ExtractFileName(CleanPath(Folder)), AppFolder) = 0) then
-          AddOwn(Folder)
+        { config / cache lines: only the two default folders above are removed whole (a --config-dir folder is not) }
+        if (Kind = 'config') or (Kind = 'cache') then
+          Continue
         else if (Kind = 'backups') or (Kind = 'recordings') or (Kind = 'calibrations') or (Kind = 'references') then
           AddFolder(Kind, Folder)
         else
@@ -254,6 +254,27 @@ begin
   end;
 end;
 
+{ Whether Path is Folder or lies inside it (case-insensitive, as Windows paths). }
+function IsInside(const Path, Folder: String): Boolean;
+var
+  P, F: String;
+begin
+  P := Lowercase(AddBackslash(CleanPath(Path)));
+  F := Lowercase(AddBackslash(CleanPath(Folder)));
+  Result := Copy(P, 1, Length(F)) = F;
+end;
+
+{ Whether one of the folders of question 2 lies inside Folder (a backups folder chosen inside the settings folder). }
+function HoldsUserFolder(const Folder: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(Folders) - 1 do
+    if IsInside(Folders[I], Folder) then
+      Result := True;
+end;
+
 function FolderIsEmpty(const Folder: String): Boolean;
 var
   FindRec: TFindRec;
@@ -291,7 +312,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   I: Integer;
-  List, Stayed: String;
+  List, Stayed, Held: String;
 begin
   { nested ifs throughout: no reliance on short-circuit evaluation of "and" }
   if CurUninstallStep <> usPostUninstall then
@@ -307,11 +328,18 @@ begin
       List := List + #13#10 + '  ' + OwnFolders[I];
   if List <> '' then
     if MsgBox('Also remove the program''s settings and cache?' + #13#10 + List, mbConfirmation,
-              MB_YESNO or MB_DEFBUTTON2) = IDYES then
+              MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
+      Held := '';
       for I := 0 to GetArrayLength(OwnFolders) - 1 do
-        if DirExists(OwnFolders[I]) then
-          if not DelTree(OwnFolders[I], True, True, True) then
+        if DirExists(OwnFolders[I]) then begin
+          if HoldsUserFolder(OwnFolders[I]) then
+            Held := Held + #13#10 + '  ' + OwnFolders[I]
+          else if not DelTree(OwnFolders[I], True, True, True) then
             Failed := Failed + #13#10 + '  ' + OwnFolders[I];
+        end;
+      if Held <> '' then
+        MsgBox('These were kept because a folder of your data is inside them:' + Held, mbInformation, MB_OK);
+    end;
 
   List := ExistingUserFolders;
   if List <> '' then

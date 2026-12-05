@@ -4,8 +4,9 @@ macOS has no uninstaller and the .deb / AppImage do not touch the folders in a h
 the two questions of the Windows uninstaller itself (packaging/windows/fnirsi_companion.iss, CurUninstallStepChanged),
 with the same rules:
 
-1. "settings and cache": the config and cache folders, removed whole. They are the program's own folders (their last
-   part is APP_NAME), never chosen by the user.
+1. "settings and cache": the config and cache folders, removed whole, but only the program's default ones
+   (paths.config_dir(), paths.cache_dir(); a --config-dir folder is not one) and never one that holds a folder of
+   question 2 (a backups folder chosen inside them, for example): that one is kept and reported.
 2. "recordings, calibration sessions, reference profiles and backups": the folders of those kinds now in use and
    their defaults under paths.documents_dir(). These folders can be chosen by the user, so only the program's own
    entries are deleted, by the names the program gives them:
@@ -29,14 +30,20 @@ USER_KINDS = ("backups", "recordings", "calibrations", "references")
 
 
 def own_folders(settings) -> list:
-    """Question 1: the config and cache folders (each once), whose last part is APP_NAME."""
+    """Question 1: the config and cache folders in use (each once) that are the program's default ones."""
+    defaults = {os.path.normcase(os.path.normpath(paths.config_dir())),
+                os.path.normcase(os.path.normpath(paths.cache_dir()))}
     out = []
     for kind, folder in settings.data_folders():
-        if kind in ("config", "cache") and os.path.basename(os.path.normpath(folder)) == paths.APP_NAME:
-            folder = os.path.normpath(folder)
-            if folder not in out:
-                out.append(folder)
+        folder = os.path.normpath(folder)
+        if kind in ("config", "cache") and os.path.normcase(folder) in defaults and folder not in out:
+            out.append(folder)
     return out
+
+
+def _inside(path: str, folder: str) -> bool:
+    p, f = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+    return p == f or p.startswith(f.rstrip(os.sep) + os.sep)
 
 
 def user_folders(settings) -> list:
@@ -84,16 +91,21 @@ def existing(folders) -> list:
     return out
 
 
-def remove_own(folders) -> list:
-    """Question 1 answered yes: removes each folder whole. Returns the paths that could not be removed."""
-    failed = []
+def remove_own(folders, user_pairs=()) -> tuple:
+    """Question 1 answered yes: removes each folder whole, except one that holds a folder of `user_pairs`
+    ((kind, folder) of question 2). Returns (paths that could not be removed, folders kept for that reason)."""
+    failed, kept = [], []
     for folder in folders:
-        if os.path.isdir(folder):
-            try:
-                shutil.rmtree(folder)
-            except OSError:
-                failed.append(folder)
-    return failed
+        if not os.path.isdir(folder):
+            continue
+        if any(_inside(u, folder) for _k, u in user_pairs):
+            kept.append(folder)
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            failed.append(folder)
+    return failed, kept
 
 
 def clean_user(pairs, doc_base: str | None = None) -> tuple:

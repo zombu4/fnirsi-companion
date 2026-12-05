@@ -137,6 +137,7 @@ class WriteReport:
     settings_changed: bool = False
     retake_needed: bool = False
     flags: int | None = None
+    undo_ok: bool = False           # the active record is the one this session wrote: "Undo this write" may revoke it
 
 
 @dataclass
@@ -444,6 +445,9 @@ class QuickCalSession:
         self.ocal_before = None
         self.ocal_after = None
         self._body_sent: bytes | None = None
+        self.write_sent = False         # the first OCAL_WRITE chunk went out; cleared only by "nothing committed"
+        self.resumed = False            # rebuilt from session.json (resume)
+        self.retake_unknown: dict = {}  # kind -> settings backup of a sweep whose end is not known
         self._copies_before: list = []
         self._gain_before = None
         self._settings_backup = ""
@@ -474,7 +478,8 @@ class QuickCalSession:
             "ocal_before": self.ocal_before, "ocal_after": self.ocal_after,
             "before": [[p, fi, z, th] for (p, fi), (z, th) in sorted(self.before.items())],
             "restore_failures": self.restore_failures, "copies_before": self._copies_before,
-            "settings_backup": self._settings_backup,
+            "settings_backup": self._settings_backup, "write_sent": self.write_sent,
+            "retake_unknown": self.retake_unknown,
         }
         _write_json(self.dir / "session.json", doc)
 
@@ -751,6 +756,9 @@ class QuickCalSession:
             raise WriteRefused("a health check never writes (no known value was used)")
         if self.restore_failures:
             raise WriteRefused("the meter's settings were not restored: " + "; ".join(self.restore_failures))
+        if self.write_sent:
+            raise WriteRefused("a write of this session was already sent: its result decides what follows (\"Check "
+                               "the calibration area again\"); nothing is written a second time")
         fr = self.fit_result
         if fr is None:
             raise WriteRefused("no fit")
@@ -788,19 +796,23 @@ class QuickCalSession:
             if self._gain_before is not None:
                 (folder / "gain-before.bin").write_bytes(self._gain_before)
             self._body_sent = body
-            self._mark("writing")
+
+            def sending():                  # right before the first chunk: from here the end is decided by OCAL_INFO
+                self.write_sent = True
+                self._mark("writing")
             say(0.3, "writing the calibration area")
             try:
-                res = dev.ocal_write(body, CONFIRM_WORD)
-            except Cancelled:
-                return self._report(WriteReport("refused", "cancelled during the backup of the calibration area: "
-                                                "nothing was written"))
+                res = dev.ocal_write(body, CONFIRM_WORD, before_send=sending)
             except (lc.OcalValidationError, SafetyRefused) as e:
                 return self._report(WriteReport("refused", "refused before anything was sent: %s" % e))
-            except (StatusError, DeviceError, AnswerTimeout, PortLost) as e:
+            except (Cancelled, StatusError, DeviceError, AnswerTimeout, PortLost, OSError) as e:
+                if not self.write_sent:
+                    return self._report(WriteReport("refused", "nothing was sent: the step before the write (the "
+                                                    "backup of the calibration area) ended with: %s" % (
+                                                        "cancelled" if isinstance(e, Cancelled) else e)))
                 return self._report(self._after_error(e))
             say(0.7, "read-back")
-            return self._report(self._readback(res))
+            return self._report(self._readback_or_stop(res))
 
     def _retake_expected(self, body: bytes) -> bool:
         """OF_RETAKE after the write: set, except when the GAIN sent is byte-identical to the GAIN of the record
@@ -810,16 +822,34 @@ class QuickCalSession:
             return bool(self.ocal_before["flags"] >> lc.OF_RETAKE & 1)
         return True
 
+    def _readback_or_stop(self, res) -> WriteReport:
+        """_readback; a request or file error during it stops the write page (the record may be committed): only
+        "Check the calibration area again" follows, nothing is written a second time."""
+        try:
+            return self._readback(res)
+        except (StatusError, DeviceError, AnswerTimeout, PortLost, OSError) as e:
+            return WriteReport("stopped", "a record was committed (slot %d, sequence %d) but its read-back could not "
+                               "be finished (%s): reconnect the meter if needed and press \"Check the calibration "
+                               "area again\"; the backups are kept" % (res.slot, res.sequence, e), res,
+                               self._settings_backup)
+
     def _readback(self, res) -> WriteReport:
+        """P6 step 4. In a resumed session the settings copies are not compared: they may have changed since the
+        write started (a short / open taken later), and a restore from the old backup would undo that. "Undo" is
+        offered only in the session that sent the write and only while the active record is the write's."""
         body = self._body_sent
         expect = self._retake_expected(body)
+        copies = [] if self.resumed else self._copies_before
         with self.dev.ocal_session():
-            mism = readback(self.dev, body, res, self._copies_before, retake_expected=expect)
+            mism = readback(self.dev, body, res, copies, retake_expected=expect)
             oi = self.dev.ocal_info()
         self.ocal_after = {"flags": oi.flags, "slot": oi.active_slot, "sequence": oi.active_sequence}
+        ours = (not self.resumed and oi.active and (oi.active_slot, oi.active_sequence) == (res.slot, res.sequence))
         if mism:
+            if self.resumed:
+                mism.append("settings copies not compared (resumed session: they may have changed since the write)")
             return WriteReport("mismatch", "the read-back differs: " + "; ".join(mism), res, self._settings_backup,
-                               mism, any(m.startswith("settings copy") for m in mism), False, oi.flags)
+                               mism, any(m.startswith("settings copy") for m in mism), False, oi.flags, ours)
         self.retake_needed = oi.flag(lc.OF_RETAKE)
         self._mark("written" if self.retake_needed else "retaken")
         return WriteReport("written", "written to slot %d, sequence %d; read back identical" % (res.slot,
@@ -844,7 +874,7 @@ class QuickCalSession:
         why = " (%s)" % err if err is not None else ""
         if (oi.active_slot, oi.active_sequence) != (before["slot"], before["sequence"]) and oi.active:
             res = lc.OcalWriteResult(0, oi.active_slot, oi.active_sequence)
-            rep = self._readback(res)
+            rep = self._readback_or_stop(res)
             rep.text = "the write ended with an error%s, but a record was committed; %s" % (why, rep.text)
             return rep
         if oi.flag(lc.OF_XFER):
@@ -852,6 +882,7 @@ class QuickCalSession:
                                "(flags: %s): nothing more is sent; the backups are kept"
                                % (why, ", ".join(lc.flag_names(oi.flags, lc.OCAL_INFO_FLAGS))), flags=oi.flags)
         self.step = "fitted"
+        self.write_sent = False
         return WriteReport("nothing committed", "the write ended with an error%s; nothing was committed (active "
                            "slot %d, sequence %d as before). A new write needs a new confirmation."
                            % (why, oi.active_slot, oi.active_sequence), flags=oi.flags)
@@ -882,8 +913,18 @@ class QuickCalSession:
         return rep
 
     def rollback(self, confirm: str):
-        """"Undo this write": OCAL_ROLLBACK mode 0 (the .ocal backup first, in the device method)."""
+        """"Undo this write": OCAL_ROLLBACK mode 0 (the .ocal backup first, in the device method), only when the
+        last write report allows it and OCAL_INFO still shows the record this session wrote as the active one."""
+        rep = self.write_report
+        if rep is None or not rep.undo_ok or rep.result is None:
+            raise WriteRefused("the active record is not known to be the one this session wrote: use Meter settings "
+                               "> Backup to roll back")
         with self.dev.ocal_session():
+            oi = self.dev.ocal_info()
+            if not oi.active or (oi.active_slot, oi.active_sequence) != (rep.result.slot, rep.result.sequence):
+                raise WriteRefused("the active record is slot %d sequence %d, not the one written (slot %d sequence "
+                                   "%d): nothing was revoked" % (oi.active_slot, oi.active_sequence,
+                                                                 rep.result.slot, rep.result.sequence))
             res = self.dev.ocal_rollback(0, confirm)
         self._mark("rolled-back")
         return res
@@ -907,6 +948,9 @@ class QuickCalSession:
         dev = self.dev
         if not dev.info.has(lc.CAP_CAL_SWEEP):
             return RetakeReport(kind, False, "this firmware has no own short / open sweep (capability 25)")
+        if self.retake_unknown:
+            return RetakeReport(kind, False, "the end of an earlier sweep is not known: press \"Check the factory "
+                                "table\" first")
         with dev.ocal_session():
             say(0.02, "lead check")
             lead = lead_check(dev, kind, sleep=self._sleep)
@@ -932,6 +976,13 @@ class QuickCalSession:
                     rec = getattr(e, "record", None)
                     return self._retake_done(RetakeReport(kind, False, "the meter's %s calibration failed: %s"
                                                           % (kind, rec.describe() if rec else e), lead, str(path)))
+                except (DeviceError, AnswerTimeout, PortLost) as e:
+                    # the meter may still run the sweep and save: no new start until the factory table is compared
+                    self.retake_unknown[kind] = str(path)
+                    return self._retake_done(RetakeReport(
+                        kind, False, "the end of the %s sweep is not known (%s): wait until the meter shows its "
+                        "measure screen, reconnect it if needed, then press \"Check the factory table\""
+                        % (kind, e), lead, str(path)))
             finally:
                 dev.meter_event.disconnect(on_event)
             say(0.92, "comparing the factory table")
@@ -948,6 +999,25 @@ class QuickCalSession:
             if kind == "short":
                 self._mark("short-retaken")
         return self._retake_done(rep)
+
+    def retake_check(self) -> list:
+        """After a sweep whose end is not known: both settings copies compared with the backup made before it (the
+        factory table below offset 0x5A4). Returns [(kind, RetakeReport)]; a kind whose table is unchanged leaves
+        retake_unknown and may be taken again (its own backup first)."""
+        out = []
+        with self.dev.ocal_session():
+            after = [self.dev.read_copy(0), self.dev.read_copy(1)]
+        for kind, path in list(self.retake_unknown.items()):
+            before = [c["data"] for c in lc.LC1020E.load_backup(Path(path))["copies"]]
+            changes = factory_table_same(before, after)
+            if changes:
+                rep = RetakeReport(kind, False, "the factory table changed: " + "; ".join(changes), None, path, None,
+                                   changes)
+            else:
+                del self.retake_unknown[kind]
+                rep = RetakeReport(kind, False, "the factory table is unchanged; take the %s again" % kind, None, path)
+            out.append((kind, self._retake_done(rep)))
+        return out
 
     def retake_status(self) -> tuple:
         """After both kinds: (ok, text) from OCAL_INFO OF_RETAKE (it must be clear)."""
@@ -1017,6 +1087,7 @@ class QuickCalSession:
                     token.clear()
                 fails = restorer.restore()
         self.after = AfterCheck(rows, cancelled, fails, text)
+        self.restore_failures = list(fails)             # kept: summary, "Restore again", and no write while they stand
         folder = self._ensure_dir()
         _write_json(folder / "check.json", asdict(self.after))
         if not cancelled and not text:
@@ -1079,6 +1150,10 @@ class QuickCalSession:
                 lines.append("  %s at %s: before %s, after %s%s" % (
                     r.part, qcal_fit._hz_text(r.hz), _pct(r.before), _pct(r.after),
                     "  <- look at this" if r.worse else ""))
+        if self.restore_failures:
+            lines.append("")
+            lines.append("NOT RESTORED (set these on the meter by hand, or press \"Restore again\"): "
+                         + "; ".join(self.restore_failures))
         lines.append("")
         lines.append("Backups: " + (", ".join(self.backups) or "none"))
         lines.append("Undo: Meter settings > Backup > roll back the own calibration area, or restore the .ocal file.")
@@ -1117,6 +1192,9 @@ class QuickCalSession:
             s.before = {(p, int(fi)): (z, th) for p, fi, z, th in doc.get("before", [])}
             s._copies_before = list(doc.get("copies_before", []))
             s._settings_backup = doc.get("settings_backup", "")
+            s.write_sent = bool(doc.get("write_sent", step == "writing"))
+            s.retake_unknown = dict(doc.get("retake_unknown", {}))
+            s.resumed = True
             if (d / "body.bin").is_file():
                 s._body_sent = (d / "body.bin").read_bytes()
             if (d / "gain-before.bin").is_file():

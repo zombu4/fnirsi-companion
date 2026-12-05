@@ -154,7 +154,7 @@ class DataFoldersTest(unittest.TestCase):
         self.cache = os.path.join(h, 'cache', paths.APP_NAME)
         self.cfg = os.path.join(h, 'config', paths.APP_NAME)
         for target, value in (('home', lambda: h), ('cache_dir', lambda: self.cache),
-                              ('documents_dir', lambda: self.docs)):
+                              ('config_dir', lambda: self.cfg), ('documents_dir', lambda: self.docs)):
             p = mock.patch.object(paths, target, value)
             p.start()
             self.addCleanup(p.stop)
@@ -196,11 +196,23 @@ class DataFoldersTest(unittest.TestCase):
             self.assertIn((kind, os.path.join(self.docs, sub)), pairs)
         self.assertEqual(len(pairs), len(set(pairs)))
         other = settings.Settings(os.path.join(self.tmp.name, 'cfg', 'settings.json'))
-        self.assertEqual(self.df.own_folders(other), [self.cache])          # a folder not named APP_NAME is not its own
+        self.assertEqual(self.df.own_folders(other), [self.cache])          # a --config-dir folder is not its own
+        named = settings.Settings(os.path.join(self.docs, 'settings.json'))   # named APP_NAME, but not the default
+        self.assertEqual(self.df.own_folders(named), [self.cache])
+
+    def test_own_folder_holding_a_data_folder_is_kept(self):
+        inside = os.path.join(self.cache, 'my-backups')
+        self.s.set('backups_folder', inside)
+        backup = self.touch(inside, 'LC1020E-0A', 'settings.bin')
+        self.touch(self.cache, 'release.bin')
+        failed, kept = self.df.remove_own(self.df.own_folders(self.s), self.df.user_folders(self.s))
+        self.assertEqual((failed, kept), ([], [self.cache]))
+        self.assertTrue(os.path.isfile(backup))
+        self.assertFalse(os.path.exists(self.cfg))
 
     def test_remove_own_and_clean_user(self):
         self.touch(self.cache, 'release.bin')
-        self.assertEqual(self.df.remove_own([self.cfg, self.cache]), [])
+        self.assertEqual(self.df.remove_own([self.cfg, self.cache]), ([], []))
         self.assertFalse(os.path.exists(self.cfg) or os.path.exists(self.cache))
         b = os.path.join(self.docs, 'Backups')
         self.touch(b, 'LC1020E-0A', 'settings.bin')
