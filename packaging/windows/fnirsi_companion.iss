@@ -317,8 +317,8 @@ begin
   if List <> '' then
     if MsgBox('Also remove your recordings, calibration sessions, reference profiles and the BACKUPS OF YOUR METERS'' ' +
               'CALIBRATION in:' + #13#10 + List + #13#10#13#10 +
-              'The backups are the only copy of each meter''s calibration, serial and options outside the meter.' +
-              #13#10#13#10 + 'Only the files and folders the program created are removed; anything else in these ' +
+              'The backups are the only copy of each meter''s calibration, serial and options outside the meter.' + #13#10#13#10 +
+              'Only the files and folders the program created are removed; anything else in these ' +
               'folders stays.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
       for I := 0 to GetArrayLength(Folders) - 1 do
         CleanFolder(Kinds[I], Folders[I]);
